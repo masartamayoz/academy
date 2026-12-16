@@ -1,15 +1,27 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { SUBSCRIPTION_PLANS, PAYMENT_METHODS, TUNISIAN_GOVERNORATES } from '@/src/constants';
 import { useNavigate } from 'react-router-dom';
-import { db, auth, handleFirestoreError, OperationType } from '@/src/lib/firebase';
-import { activateSubscriptionWithLinkedUsers, syncSubscriptionOnLink, getPlanExpiryDate, getLinkedFamilyUserIds } from '@/src/lib/subscriptionService';
-import { collection, query, where, getDocs, doc, updateDoc, serverTimestamp, orderBy, addDoc, deleteDoc, onSnapshot, setDoc } from 'firebase/firestore';
-import { User, getAuth, createUserWithEmailAndPassword, signOut, setPersistence, inMemoryPersistence } from 'firebase/auth';
 import { initializeApp, deleteApp } from 'firebase/app';
-import { firebaseConfig } from '@/src/lib/firebase';
+import { auth, db, functions, firebaseConfig, OperationType, reportFirestoreListenerError } from '@/src/lib/firebase';
+import { activateSubscriptionWithLinkedUsers, syncSubscriptionOnLink, getPlanExpiryDate, getLinkedFamilyUserIds } from '@/src/lib/subscriptionService';
+import { collection, query, where, limit, getDocs, getDoc, doc, updateDoc, serverTimestamp, addDoc, deleteDoc, onSnapshot, setDoc, runTransaction } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
+import { User, getAuth, createUserWithEmailAndPassword, updateProfile, deleteUser, signOut } from 'firebase/auth';
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'motion/react';
-import { uploadLessonPdfSigned } from '@/src/lib/cloudinaryService';
+import {
+  uploadLessonPdfSigned,
+  uploadLessonThumbnailSigned,
+  mirrorYouTubeThumbnailToCloudinary,
+} from '@/src/lib/cloudinaryService';
+import { normalizePhoneClient, buildClientPhoneVariants, isInternalAuthEmailAddress } from '@/src/lib/phoneUtils';
+import { syncContentEntitlements, syncContentEntitlementsWithRetry } from '@/src/lib/entitlements';
+import {
+  syncVideoCatalogEntry,
+  deleteVideoCatalogEntry,
+  backfillVideoCatalog,
+  sanitizeSafeThumbnailUrl,
+} from '@/src/lib/videoCatalog';
 import { 
   Users as UsersIcon, 
   Receipt as ReceiptIcon, 
@@ -68,7 +80,8 @@ import {
   Square,
   Check,
   Edit3,
-  X
+  X,
+  Image as ImageIcon
 } from 'lucide-react';
 import { cn, formatContentTitle } from '@/src/lib/utils';
 import PhoneInputWithCountry from '@/src/components/common/PhoneInputWithCountry';
@@ -77,6 +90,20 @@ import { Country, DEFAULT_COUNTRY } from '@/src/constants/countries';
 const toDatetimeLocal = (d: Date) => {
   const pad = (n: number) => n.toString().padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
+const isCloudFunctionUnavailableError = (err: unknown): boolean => {
+  const fnCode = String((err as { code?: unknown })?.code || '').toLowerCase();
+  const fnMsg = String((err as { message?: unknown })?.message || '').toLowerCase();
+  return (
+    fnCode === 'functions/internal' ||
+    fnCode === 'functions/unavailable' ||
+    fnCode === 'functions/not-found' ||
+    fnCode === 'functions/unimplemented' ||
+    fnMsg === 'internal' ||
+    fnMsg.includes('failed to fetch') ||
+    fnMsg.includes('network')
+  );
 };
 
 const getPresetEndDate = (baseDateStr: string, preset: '7d' | '15d' | '30d' | 'trimester' | 'year'): Date => {
@@ -110,6 +137,28 @@ const getPresetEndDate = (baseDateStr: string, preset: '7d' | '15d' | '30d' | 't
     return endJune;
   }
   return target;
+};
+
+const CLASSIFIED_CONTENT_TYPES = new Set(['assignment', 'synthesis', 'exercise']);
+
+type TrimesterBucket = '1' | '2' | '3' | 'unassigned';
+
+const getPostTrimesterBucket = (item: any): TrimesterBucket => {
+  const raw = String(item?.trimester ?? '').trim();
+  if (raw === '1' || raw === '2' || raw === '3') return raw;
+  return 'unassigned';
+};
+
+const getPostOrderNumber = (item: any): number | null => {
+  const parsed = Number(item?.order);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
+};
+
+const getTrimesterArabicLabel = (t: string): string => {
+  if (t === '1') return 'الثلاثي الأول';
+  if (t === '2') return 'الثلاثي الثاني';
+  if (t === '3') return 'الثلاثي الثالث';
+  return 'غير مصنف (بدون ثلاثي)';
 };
 
 interface Props {
@@ -155,6 +204,12 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
   const [contentSearch, setContentSearch] = useState('');
   const [contentLevelFilter, setContentLevelFilter] = useState('all');
   const [contentTypeFilter, setContentTypeFilter] = useState('all');
+  const [contentTrimesterFilter, setContentTrimesterFilter] = useState<'all' | '1' | '2' | '3' | 'unassigned'>('all');
+  const [contentNumberFilter, setContentNumberFilter] = useState<string>('all');
+  const [updatingContentGovernanceId, setUpdatingContentGovernanceId] = useState<string | null>(null);
+  const [isSyncingCatalog, setIsSyncingCatalog] = useState(false);
+  const [isSyncingThumbnails, setIsSyncingThumbnails] = useState(false);
+  const [thumbSyncProgress, setThumbSyncProgress] = useState({ done: 0, total: 0 });
   const [maintenanceActionTab, setMaintenanceActionTab] = useState<'bulk' | 'selective' | 'total'>('bulk');
   const [maintenanceSearch, setMaintenanceSearch] = useState('');
   const [maintenanceFilter, setMaintenanceFilter] = useState('users');
@@ -244,6 +299,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
     videoUrls: [''],
     pdfText: '',
     pdfSolution: '',
+    thumbnailUrl: '',
     term: '1',
     order: 1,
     isFree: false,
@@ -256,7 +312,8 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
 
   const [uploading, setUploading] = useState({
     pdfText: false,
-    pdfSolution: false
+    pdfSolution: false,
+    thumb: false,
   });
 
   const handleFileUpload = async (
@@ -315,11 +372,93 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
     }
   };
 
+  const handleThumbnailUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    explicitLessonId?: string
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+
+    if (file.type && !file.type.startsWith('image/')) {
+      toast.error('يرجى اختيار ملف صورة صالح (JPG, PNG, WebP).');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      toast.error('حجم الصورة كبير جداً (الحد الأقصى 5 ميغابايت).');
+      return;
+    }
+
+    const activeLessonId = explicitLessonId || editingContent?.id || newContentId;
+    const cleanLessonId = String(activeLessonId).trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    setUploading((prev) => ({ ...prev, thumb: true }));
+    try {
+      const result = await uploadLessonThumbnailSigned(file, cleanLessonId);
+      if (result.secure_url) {
+        if (editingContent) {
+          setEditingContent((prev: any) => ({ ...prev, thumbnailUrl: result.secure_url }));
+        } else {
+          setNewContent((prev) => ({ ...prev, thumbnailUrl: result.secure_url }));
+        }
+        toast.success('تم رفع وحفظ الصورة المصغّرة بنجاح');
+      }
+    } catch (err: any) {
+      console.error('Thumbnail upload error:', err);
+      toast.error(err?.message || 'فشل رفع الصورة المصغّرة');
+    } finally {
+      setUploading((prev) => ({ ...prev, thumb: false }));
+    }
+  };
+
+  const handleMirrorSingleThumbnail = async (
+    explicitLessonId: string | undefined,
+    videoUrls: string[] | undefined,
+    singleUrl: string | undefined,
+    isEdit: boolean
+  ) => {
+    const firstVideoUrl =
+      (Array.isArray(videoUrls) ? videoUrls.find((u) => typeof u === 'string' && u.trim()) : '') ||
+      String(singleUrl || '').trim();
+
+    if (!firstVideoUrl) {
+      toast.error('أضف رابط فيديو يوتيوب أولاً لجلب صورته المصغّرة.');
+      return;
+    }
+
+    const activeLessonId = explicitLessonId || (isEdit ? editingContent?.id : newContentId);
+    const cleanLessonId = String(activeLessonId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (!cleanLessonId) return;
+
+    setUploading((prev) => ({ ...prev, thumb: true }));
+    try {
+      const mirrored = await mirrorYouTubeThumbnailToCloudinary(firstVideoUrl, cleanLessonId);
+      if (!mirrored?.secure_url) {
+        toast.error('تعذّر استخراج معرّف فيديو يوتيوب صالح من الرابط.');
+        return;
+      }
+      if (isEdit) {
+        setEditingContent((prev: any) => ({ ...prev, thumbnailUrl: mirrored.secure_url }));
+      } else {
+        setNewContent((prev) => ({ ...prev, thumbnailUrl: mirrored.secure_url }));
+      }
+      toast.success('تم جلب الصورة المصغّرة من يوتيوب وحفظها بأمان في Cloudinary');
+    } catch (err: any) {
+      console.error('Mirror thumbnail error:', err);
+      toast.error(err?.message || 'تعذّر جلب الصورة المصغّرة حالياً.');
+    } finally {
+      setUploading((prev) => ({ ...prev, thumb: false }));
+    }
+  };
+
   const [activeSubTab, setActiveSubTab] = useState<'weekly' | 'scheduled' | 'logs'>('weekly');
   const [generateStartDate, setGenerateStartDate] = useState('');
   const [generateEndDate, setGenerateEndDate] = useState('');
   const [generateLevel, setGenerateLevel] = useState('all');
   const [generateGroupId, setGenerateGroupId] = useState('all');
+  const [scheduledLevelFilter, setScheduledLevelFilter] = useState<string>('all');
+  const [scheduledPeriodFilter, setScheduledPeriodFilter] = useState<'all' | 'today' | 'week' | 'month' | 'upcoming' | 'past' | 'custom'>('all');
+  const [scheduledCustomStartDate, setScheduledCustomStartDate] = useState('');
+  const [scheduledCustomEndDate, setScheduledCustomEndDate] = useState('');
   const [newSession, setNewSession] = useState({
     teacherId: '',
     groupId: '',
@@ -386,10 +525,28 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
     }
   }, [activeTab]);
 
+  const adminPermissionToastShownRef = useRef(false);
+
   useEffect(() => {
+    const targetUid = user?.uid;
+    if (!targetUid) return;
+
+    let disposed = false;
+    const isCallbackCurrent = () => !disposed && (auth.currentUser?.uid || '') === targetUid;
+    const handleAdminListenerError = (err: unknown, path: string) => {
+      if (!isCallbackCurrent()) return;
+      const classified = reportFirestoreListenerError(err, OperationType.LIST, path);
+      setLoading(false);
+      if (classified.category === 'permission-denied' && !adminPermissionToastShownRef.current) {
+        adminPermissionToastShownRef.current = true;
+        toast.error('تعذّر تحميل بيانات الإدارة لعدم توفر صلاحية الوصول في الخادم.');
+      }
+    };
+
     setLoading(true);
     
     const unsubUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const users: any[] = [];
       snapshot.forEach(d => users.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, users }));
@@ -400,9 +557,10 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         teachers: users.filter(u => u.userType === 'teacher').length
       }));
       setLoading(false);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'users'));
+    }, (err) => handleAdminListenerError(err, 'users'));
 
     const unsubReceipts = onSnapshot(collection(db, 'receipts'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const receipts: any[] = [];
       snapshot.forEach(d => receipts.push({ id: d.id, ...d.data() }));
       const revenue = receipts.filter(r => r.status === 'approved').reduce((acc, r) => acc + (parseFloat(r.price) || 0), 0);
@@ -412,65 +570,75 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         receipts: receipts.filter(r => r.status === 'pending').length,
         revenue
       }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'receipts'));
+    }, (err) => handleAdminListenerError(err, 'receipts'));
 
     const unsubSessions = onSnapshot(collection(db, 'teacherSessions'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const sessions: any[] = [];
       snapshot.forEach(d => sessions.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, teacherSessions: sessions }));
       setStats(prev => ({ ...prev, sessions: snapshot.size }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'teacherSessions'));
+    }, (err) => handleAdminListenerError(err, 'teacherSessions'));
 
     const unsubContent = onSnapshot(collection(db, 'videos'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const content: any[] = [];
       snapshot.forEach(d => content.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, content }));
       setStats(prev => ({ ...prev, content: snapshot.size }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'videos'));
+    }, (err) => handleAdminListenerError(err, 'videos'));
 
     const unsubGroups = onSnapshot(collection(db, 'groups'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const groups: any[] = [];
       snapshot.forEach(d => groups.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, groups }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'groups'));
+    }, (err) => handleAdminListenerError(err, 'groups'));
 
     const unsubWallets = onSnapshot(collection(db, 'wallets'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const w: any[] = [];
       snapshot.forEach(d => w.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, wallets: w }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'wallets'));
+    }, (err) => handleAdminListenerError(err, 'wallets'));
 
     const unsubAttendance = onSnapshot(collection(db, 'attendance'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const att: any[] = [];
       snapshot.forEach(d => att.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, attendance: att }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'attendance'));
+    }, (err) => handleAdminListenerError(err, 'attendance'));
 
     const unsubPayouts = onSnapshot(collection(db, 'payoutRequests'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const p: any[] = [];
       snapshot.forEach(d => p.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, payoutRequests: p }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'payoutRequests'));
+    }, (err) => handleAdminListenerError(err, 'payoutRequests'));
 
     const unsubAccessRules = onSnapshot(collection(db, 'contentAccessRules'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const rules: any[] = [];
       snapshot.forEach(d => rules.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, contentAccessRules: rules }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'contentAccessRules'));
+    }, (err) => handleAdminListenerError(err, 'contentAccessRules'));
 
     const unsubParentChildren = onSnapshot(collection(db, 'parentChildren'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const parentChildren: any[] = [];
       snapshot.forEach(d => parentChildren.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, parentChildren }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'parentChildren'));
+    }, (err) => handleAdminListenerError(err, 'parentChildren'));
 
     const unsubFreeOfferRules = onSnapshot(collection(db, 'freeOfferRules'), (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const rules: any[] = [];
       snapshot.forEach(d => rules.push({ id: d.id, ...d.data() }));
       setData(prev => ({ ...prev, freeOfferRules: rules }));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'freeOfferRules'));
+    }, (err) => handleAdminListenerError(err, 'freeOfferRules'));
 
     return () => {
+      disposed = true;
       unsubUsers();
       unsubReceipts();
       unsubSessions();
@@ -483,110 +651,481 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       unsubParentChildren();
       unsubFreeOfferRules();
     };
-  }, []);
+  }, [user?.uid]);
+
+    const syncEntitlementsFromFirestore = async () => {
+      try {
+        await syncContentEntitlementsWithRetry(
+          async () => {
+            const [rulesSnap, offersSnap, linksSnap, groupsSnap, usersSnap] = await Promise.all([
+              getDocs(collection(db, 'contentAccessRules')),
+              getDocs(collection(db, 'freeOfferRules')),
+              getDocs(collection(db, 'parentChildren')),
+              getDocs(collection(db, 'groups')),
+              getDocs(collection(db, 'users')),
+            ]);
+            await syncContentEntitlements(db, {
+              contentAccessRules: rulesSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+              freeOfferRules: offersSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+              parentChildren: linksSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+              groups: groupsSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+              users: usersSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+            });
+          },
+          { maxAttempts: 3, baseDelayMs: 250 }
+        );
+      } catch (e) {
+        console.error('Failed syncing contentEntitlements:', e);
+        toast.error('تعذر تحديث صلاحيات المحتوى المجاني تلقائياً، تم الإبقاء على الصلاحيات السابقة مؤمّنة.');
+      }
+    };
+
+    const entitlementsBackfilledRef = useRef(false);
+    useEffect(() => {
+      if (entitlementsBackfilledRef.current) return;
+      if (
+        data.contentAccessRules.length === 0 &&
+        data.freeOfferRules.length === 0 &&
+        data.parentChildren.length === 0
+      ) {
+        return;
+      }
+      entitlementsBackfilledRef.current = true;
+      getDoc(doc(db, 'contentEntitlements', 'shared_grants'))
+        .then((snap) => {
+          if (!snap.exists()) {
+            return syncEntitlementsFromFirestore();
+          }
+        })
+        .catch((err) => console.warn('Entitlement backfill check failed:', err));
+    }, [data.contentAccessRules.length, data.freeOfferRules.length, data.parentChildren.length]);
+
+    const catalogBackfilledRef = useRef(false);
+    const catalogBackfillingRef = useRef(false);
+    useEffect(() => {
+      if (catalogBackfilledRef.current || catalogBackfillingRef.current) return;
+      if (data.content.length === 0) return;
+      catalogBackfillingRef.current = true;
+      backfillVideoCatalog(db, data.content)
+        .then(() => {
+          catalogBackfilledRef.current = true;
+        })
+        .catch((err) => {
+          console.warn('Video catalog backfill warning:', err);
+        })
+        .finally(() => {
+          catalogBackfillingRef.current = false;
+        });
+    }, [data.content.length]);
+
+    const parentLinksMigratedRef = useRef(false);
+    useEffect(() => {
+      if (parentLinksMigratedRef.current) return;
+      const legacyLinks = (data.parentChildren || []).filter(
+        (pc) => pc.parentId && pc.childId && pc.id !== `${pc.parentId}_${pc.childId}`
+      );
+      if (legacyLinks.length === 0) return;
+      parentLinksMigratedRef.current = true;
+      (async () => {
+        let migratedAny = false;
+        for (const link of legacyLinks) {
+          const canonicalId = `${link.parentId}_${link.childId}`;
+          try {
+            const canonicalRef = doc(db, 'parentChildren', canonicalId);
+            const existingCanonical = await getDoc(canonicalRef).catch(() => null);
+            if (!existingCanonical?.exists()) {
+              await setDoc(canonicalRef, {
+                parentId: link.parentId,
+                childId: link.childId,
+                createdAt: link.createdAt || serverTimestamp(),
+              });
+            }
+            await deleteDoc(doc(db, 'parentChildren', link.id));
+            migratedAny = true;
+          } catch (migErr) {
+            console.warn(`Admin legacy link migration warning for ${link.id}:`, migErr);
+          }
+        }
+        if (migratedAny) {
+          await syncEntitlementsFromFirestore();
+        }
+      })();
+    }, [data.parentChildren.length]);
+
+    const handleManualCatalogSync = async () => {
+      if (isSyncingCatalog) return;
+      setIsSyncingCatalog(true);
+      try {
+        const res = await backfillVideoCatalog(db, data.content);
+        catalogBackfilledRef.current = true;
+        toast.success(`تمت مزامنة فهرس الدروس (${res.total} عنصر، تم تحديث ${res.upserted})`);
+      } catch (err) {
+        console.error('Manual video catalog sync failed:', err);
+        toast.error('تعذّرت مزامنة فهرس الدروس. تحقق من الصلاحيات وحاول مجدداً.');
+      } finally {
+        setIsSyncingCatalog(false);
+      }
+    };
+
+    const handleSyncAllVideoThumbnails = async () => {
+      if (isSyncingThumbnails || data.content.length === 0) return;
+
+      const candidates = data.content.filter((item) => {
+        if (sanitizeSafeThumbnailUrl(item?.thumbnailUrl)) return false;
+        const firstVideo =
+          (Array.isArray(item?.videoUrls)
+            ? item.videoUrls.find((u: unknown) => typeof u === 'string' && u.trim().length > 0)
+            : '') || String(item?.videoUrl || '').trim();
+        return /(?:v=|youtu\.be\/|embed\/)([a-zA-Z0-9_-]{11})/.test(firstVideo);
+      });
+
+      if (candidates.length === 0) {
+        toast.info('جميع الدروس المصوّرة تحتوي بالفعل على صور مصغّرة آمنة.');
+        return;
+      }
+
+      setIsSyncingThumbnails(true);
+      setThumbSyncProgress({ done: 0, total: candidates.length });
+      let mirroredCount = 0;
+      let abortedForConfig = false;
+
+      try {
+        for (let i = 0; i < candidates.length; i += 3) {
+          if (abortedForConfig) break;
+          const batchSlice = candidates.slice(i, i + 3);
+          await Promise.all(
+            batchSlice.map(async (item) => {
+              const firstVideo =
+                (Array.isArray(item.videoUrls)
+                  ? item.videoUrls.find((u: unknown) => typeof u === 'string' && u.trim().length > 0)
+                  : '') || String(item.videoUrl || '').trim();
+              try {
+                const mirrored = await mirrorYouTubeThumbnailToCloudinary(firstVideo, item.id);
+                if (mirrored?.secure_url) {
+                  await updateDoc(doc(db, 'videos', item.id), {
+                    thumbnailUrl: mirrored.secure_url,
+                  });
+                  await syncVideoCatalogEntry(db, item.id, {
+                    ...item,
+                    thumbnailUrl: mirrored.secure_url,
+                  });
+                  mirroredCount += 1;
+                }
+              } catch (err: any) {
+                const code = String(err?.code || '').toLowerCase();
+                const msg = String(err?.message || '').toLowerCase();
+                if (
+                  code.includes('missing-cloudinary-secret') ||
+                  code.includes('functions/unavailable') ||
+                  msg.includes('cloudinary_api_secret')
+                ) {
+                  abortedForConfig = true;
+                } else {
+                  console.warn(`Thumbnail sync skipped for ${item.id}:`, err);
+                }
+              } finally {
+                setThumbSyncProgress((prev) => ({ ...prev, done: prev.done + 1 }));
+              }
+            })
+          );
+        }
+
+        if (abortedForConfig && mirroredCount === 0) {
+          toast.error('خدمة توقيع Cloudinary غير مهيأة على الخادم حالياً. أضف مفتاح CLOUDINARY_API_SECRET أو ارفع الصور يدوياً.');
+        } else if (mirroredCount > 0) {
+          toast.success(`تم حفظ الصورة المصغّرة لـ ${mirroredCount} فيديو في فهرس الدروس بنجاح`);
+        } else {
+          toast.warning('لم يتم جلب صور جديدة. تحقق من روابط الفيديوهات أو اتصال Cloudinary.');
+        }
+      } finally {
+        setIsSyncingThumbnails(false);
+        setThumbSyncProgress({ done: 0, total: 0 });
+      }
+    };
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
-    let secondaryApp = null;
     try {
-      // 1. Create a secondary Firebase app instance to avoid logging out the current admin
-      const secondaryAppName = `secondary-app-${Date.now()}`;
-      secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
-      const secondaryAuth = getAuth(secondaryApp);
-
-      // 1.1 Set persistence to 'none' (inMemory) for the secondary app to isolate it from the main app
-      await setPersistence(secondaryAuth, inMemoryPersistence);
-
-      // 2. Create the user in Firebase Authentication
-      const userCredential = await createUserWithEmailAndPassword(
-        secondaryAuth,
-        newUser.email,
-        newUser.password
-      );
-      const uid = userCredential.user.uid;
-
-      // Clean phone number if provided
-      let userPhone = newUser.phone ? newUser.phone.trim() : '';
-      if (userPhone) {
-        let cleaned = userPhone.replace(/[^\d+]/g, '');
-        if (cleaned.startsWith('00')) {
-          cleaned = '+' + cleaned.slice(2);
-        }
-        if (/^\d{8}$/.test(cleaned)) {
-          cleaned = adminPhoneCountry.dialCode + cleaned;
-        } else if (!cleaned.startsWith('+')) {
-          cleaned = adminPhoneCountry.dialCode + cleaned;
-        }
-        userPhone = cleaned;
+      const cleanFirst = String(newUser.firstName || '').trim();
+      const cleanLast = String(newUser.lastName || '').trim();
+      if (!cleanFirst || !cleanLast || cleanFirst.length > 100 || cleanLast.length > 100) {
+        toast.error('الاسم واللقب مطلوبان وبصيغة صالحة');
+        setLoading(false);
+        return;
       }
 
-      // 3. Save user info to Firestore using the generated UID
-      const { linkedUserId, ...userDataToSave } = newUser;
-      const parentFirst = newUser.userType === 'student' ? (newUser.parentFirstName || '').trim() : '';
-      const parentLast = newUser.userType === 'student' ? (newUser.parentLastName || '').trim() : '';
-      const parentFullName = (parentFirst || parentLast) ? `${parentFirst} ${parentLast}`.trim() : '';
+      const rawPhoneInput = newUser.phone ? newUser.phone.trim() : '';
+      const userPhone = rawPhoneInput
+        ? normalizePhoneClient(rawPhoneInput, adminPhoneCountry.dialCode)
+        : '';
+      if (rawPhoneInput && !userPhone) {
+        toast.error('صيغة رقم الهاتف غير صحيحة');
+        setLoading(false);
+        return;
+      }
 
-      await setDoc(doc(db, 'users', uid), {
-        ...userDataToSave,
-        phone: userPhone,
-        parentFirstName: parentFirst,
-        parentLastName: parentLast,
-        parentName: parentFullName,
-        displayName: `${newUser.firstName} ${newUser.lastName}`.trim(),
-        subscriptionStatus: 'inactive',
-        createdAt: serverTimestamp(),
-        uid: uid
-      });
-
-      // 3.1 Link user to existing family member if selected
-      if (linkedUserId) {
-        let parentId = '';
-        let childId = '';
-        if (newUser.userType === 'parent') {
-          parentId = uid;
-          childId = linkedUserId;
-        } else if (newUser.userType === 'student') {
-          parentId = linkedUserId;
-          childId = uid;
-        }
-
-        if (parentId && childId) {
-          const linkId = `${parentId}_${childId}`;
-          await setDoc(doc(db, 'parentChildren', linkId), {
-            parentId,
-            childId,
-            createdAt: serverTimestamp(),
-            createdBy: 'admin'
-          });
-          await syncSubscriptionOnLink(parentId, childId);
+      const trimmedEmail = String(newUser.email || '').trim();
+      if (trimmedEmail) {
+        const emailLooksValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail);
+        if (!emailLooksValid || trimmedEmail.length > 200 || isInternalAuthEmailAddress(trimmedEmail)) {
+          toast.error('البريد الإلكتروني غير صالح');
+          setLoading(false);
+          return;
         }
       }
 
-      // 4. Sign out the newly created user from the secondary instance
-      await signOut(secondaryAuth);
-      
-      toast.success(`تمت إضافة المستخدم بنجاح: ${newUser.firstName} ${newUser.lastName}${linkedUserId ? ' وتم الربط بالحساب المختار بنجاح' : ''}`);
+      if (!trimmedEmail && !userPhone) {
+        toast.error('يرجى إدخال البريد الإلكتروني أو رقم الهاتف على الأقل');
+        setLoading(false);
+        return;
+      }
+
+      const rawPassword = String(newUser.password || '');
+      if (rawPassword.length < 6) {
+        toast.error('كلمة المرور ضعيفة جداً (يجب أن لا تقل عن 6 أحرف)');
+        setLoading(false);
+        return;
+      }
+
+      const { linkedUserId, password, ...safeProfileFields } = newUser;
+
+      try {
+        const adminCreateUserFn = httpsCallable<
+          Record<string, unknown>,
+          { success: boolean; uid: string; displayName: string }
+        >(functions, 'adminCreateUser');
+
+        await adminCreateUserFn({
+          ...safeProfileFields,
+          firstName: cleanFirst,
+          lastName: cleanLast,
+          email: trimmedEmail,
+          password,
+          phone: userPhone,
+          countryDialCode: adminPhoneCountry.dialCode,
+          linkedUserId: linkedUserId || '',
+        });
+      } catch (fnErr: any) {
+        if (!isCloudFunctionUnavailableError(fnErr)) {
+          throw fnErr;
+        }
+
+        console.warn('adminCreateUser unavailable, using isolated secondary-app fallback:', fnErr);
+
+        const phoneDigits = userPhone ? userPhone.replace(/[^\d]/g, '') : '';
+        if (phoneDigits && (rawPassword === phoneDigits || rawPassword === userPhone || /^([a-zA-Z0-9])\1{5,}$/.test(rawPassword))) {
+          const weakErr = new Error('يرجى اختيار كلمة مرور أقوى لا تطابق رقم الهاتف') as Error & { code?: string };
+          weakErr.code = 'functions/invalid-argument';
+          throw weakErr;
+        }
+
+        if (trimmedEmail) {
+          const emailLower = trimmedEmail.toLowerCase();
+          const inMemoryEmailMatch = data.users.some(
+            (u) => typeof u.email === 'string' && u.email.trim().toLowerCase() === emailLower
+          );
+          if (inMemoryEmailMatch) {
+            const dupEmailErr = new Error('هذا البريد الإلكتروني مستخدم بالفعل لحساب آخر') as Error & { code?: string };
+            dupEmailErr.code = 'functions/already-exists';
+            throw dupEmailErr;
+          }
+          const emailVariants = Array.from(new Set([trimmedEmail, emailLower]));
+          const existingEmailSnap = await getDocs(
+            query(collection(db, 'users'), where('email', 'in', emailVariants), limit(1))
+          );
+          if (!existingEmailSnap.empty) {
+            const dupEmailErr = new Error('هذا البريد الإلكتروني مستخدم بالفعل لحساب آخر') as Error & { code?: string };
+            dupEmailErr.code = 'functions/already-exists';
+            throw dupEmailErr;
+          }
+        }
+
+        if (userPhone) {
+          const phoneVariants = buildClientPhoneVariants(rawPhoneInput, adminPhoneCountry.dialCode);
+          if (phoneVariants.length > 0) {
+            const existingPhoneSnap = await getDocs(
+              query(collection(db, 'users'), where('phone', 'in', phoneVariants), limit(1))
+            );
+            if (!existingPhoneSnap.empty) {
+              const dupErr = new Error('رقم الهاتف مسجّل مسبقاً لحساب آخر') as Error & { code?: string };
+              dupErr.code = 'functions/already-exists';
+              throw dupErr;
+            }
+          }
+        }
+
+        let authEmail = trimmedEmail;
+        const makeFallbackNonceEmail = () => {
+          const nonceBytes = new Uint8Array(6);
+          crypto.getRandomValues(nonceBytes);
+          const nonce = Array.from(nonceBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+          return `acct_${phoneDigits || 'user'}_${nonce}@phone-auth.masartamayoz.internal`;
+        };
+        if (!authEmail) {
+          authEmail = phoneDigits
+            ? `acct_${phoneDigits}@phone-auth.masartamayoz.internal`
+            : makeFallbackNonceEmail();
+        }
+
+        const displayName = `${cleanFirst} ${cleanLast}`;
+        const secondaryAppName = `masar_admin_user_creator_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
+        const secondaryAuth = getAuth(secondaryApp);
+
+        try {
+          let createdCred;
+          try {
+            createdCred = await createUserWithEmailAndPassword(secondaryAuth, authEmail, rawPassword);
+          } catch (createAuthErr: any) {
+            if (
+              !trimmedEmail &&
+              phoneDigits &&
+              createAuthErr?.code === 'auth/email-already-in-use'
+            ) {
+              createdCred = await createUserWithEmailAndPassword(
+                secondaryAuth,
+                makeFallbackNonceEmail(),
+                rawPassword
+              );
+            } else {
+              throw createAuthErr;
+            }
+          }
+          const newUid = createdCred.user.uid;
+          let userDocCreated = false;
+
+          try {
+            await updateProfile(createdCred.user, { displayName });
+          } catch {
+            // Non-fatal profile displayName update
+          }
+
+          try {
+            const role = newUser.userType || 'student';
+            const parentFirst = role === 'student' ? String(newUser.parentFirstName || '').trim() : '';
+            const parentLast = role === 'student' ? String(newUser.parentLastName || '').trim() : '';
+            const parentName = parentFirst || parentLast ? `${parentFirst} ${parentLast}`.trim() : '';
+
+            const userDocPayload: Record<string, unknown> = {
+              uid: newUid,
+              firstName: cleanFirst,
+              lastName: cleanLast,
+              displayName,
+              email: trimmedEmail,
+              hasRealEmail: Boolean(trimmedEmail),
+              phone: userPhone || '',
+              phoneVerified: false,
+              otpVerificationStatus: 'disabled_pending_future_release',
+              userType: role,
+              subject: String(newUser.subject || 'الرياضيات'),
+              level: String(newUser.level || '7'),
+              address: String(newUser.address || ''),
+              group: String(newUser.group || ''),
+              birthDate: String(newUser.birthDate || ''),
+              wilaya: String(newUser.wilaya || ''),
+              subscriptionStatus: 'inactive',
+              createdAt: serverTimestamp(),
+            };
+
+            if (phoneDigits) {
+              userDocPayload.phoneKey = phoneDigits;
+            }
+            if (role === 'student') {
+              userDocPayload.parentFirstName = parentFirst;
+              userDocPayload.parentLastName = parentLast;
+              userDocPayload.parentName = parentName;
+            }
+
+            await setDoc(doc(db, 'users', newUid), userDocPayload);
+            userDocCreated = true;
+
+            if (linkedUserId) {
+              let parentId = '';
+              let childId = '';
+              if (role === 'parent') {
+                parentId = newUid;
+                childId = String(linkedUserId);
+              } else if (role === 'student') {
+                parentId = String(linkedUserId);
+                childId = newUid;
+              }
+              if (parentId && childId) {
+                await setDoc(doc(db, 'parentChildren', `${parentId}_${childId}`), {
+                  parentId,
+                  childId,
+                  createdAt: serverTimestamp(),
+                  createdBy: 'admin',
+                });
+              }
+            }
+          } catch (writeErr) {
+            if (userDocCreated) {
+              await deleteDoc(doc(db, 'users', newUid)).catch(() => {});
+            }
+            await deleteUser(createdCred.user).catch(() => {});
+            throw writeErr;
+          }
+        } finally {
+          await signOut(secondaryAuth).catch(() => {});
+          await deleteApp(secondaryApp).catch(() => {});
+        }
+      }
+
+      toast.success(`تمت إضافة المستخدم بنجاح: ${cleanFirst} ${cleanLast}${linkedUserId ? ' وتم الربط بالحساب المختار بنجاح' : ''}`);
       setNewUser({ firstName: '', lastName: '', email: '', password: '', phone: '', parentFirstName: '', parentLastName: '', userType: 'student', subject: 'الرياضيات', level: '7', address: '', group: '', birthDate: '', wilaya: '', linkedUserId: '' });
       setAdminNationalPhone('');
       setAdminPhoneCountry(DEFAULT_COUNTRY);
     } catch (err: any) {
-      console.error('Error creating user:', err);
-      let errorMsg = 'حدث خطأ أثناء إضافة المستخدم';
-      
-      if (err.code === 'auth/email-already-in-use') {
-        errorMsg = 'هذا البريد الإلكتروني مستخدم بالفعل';
-      } else if (err.code === 'auth/weak-password') {
-        errorMsg = 'كلمة المرور ضعيفة جداً (يجب أن لا تقل عن 6 أحرف)';
-      } else if (err.code === 'auth/invalid-email') {
-        errorMsg = 'البريد الإلكتروني غير صالح';
+      const rawCode = String(err?.code || '').toLowerCase();
+      const rawMsg = String(err?.message || '').toLowerCase();
+      const isExpectedValidationErr =
+        rawCode === 'functions/already-exists' ||
+        rawCode === 'auth/email-already-in-use' ||
+        rawCode === 'auth/weak-password' ||
+        rawCode === 'functions/invalid-argument' ||
+        rawCode === 'auth/invalid-email' ||
+        rawMsg.includes('email-already') ||
+        rawMsg.includes('already exists') ||
+        rawMsg.includes('invalid-email');
+
+      if (isExpectedValidationErr) {
+        console.warn('User creation validation notice:', rawCode || err?.message);
+      } else {
+        console.error('Error creating user:', err);
       }
-      
+
+      let errorMsg = 'حدث خطأ أثناء إضافة المستخدم';
+
+      if (rawCode === 'functions/already-exists' && err?.message) {
+        errorMsg = err.message;
+      } else if (
+        rawCode === 'auth/email-already-in-use' ||
+        rawMsg.includes('email-already') ||
+        rawMsg.includes('already exists')
+      ) {
+        errorMsg = 'هذا البريد الإلكتروني مستخدم بالفعل لحساب آخر';
+      } else if (
+        rawCode === 'auth/weak-password' ||
+        rawMsg.includes('password') ||
+        rawCode === 'functions/invalid-argument'
+      ) {
+        errorMsg =
+          rawCode === 'auth/weak-password'
+            ? 'كلمة المرور ضعيفة جداً (يجب أن لا تقل عن 6 أحرف)'
+            : err?.message || 'كلمة المرور ضعيفة جداً (يجب أن لا تقل عن 6 أحرف)';
+      } else if (rawCode === 'auth/invalid-email' || rawMsg.includes('invalid-email')) {
+        errorMsg = 'البريد الإلكتروني غير صالح';
+      } else if (
+        rawCode === 'permission-denied' ||
+        rawCode === 'functions/permission-denied' ||
+        rawMsg.includes('missing or insufficient permissions')
+      ) {
+        errorMsg = 'ممنوع: صلاحيات المدير غير مفعلة لهذا الحساب';
+      }
+
       toast.error(errorMsg);
     } finally {
-      if (secondaryApp) {
-        await deleteApp(secondaryApp);
-      }
       setLoading(false);
     }
   };
@@ -626,7 +1165,30 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       }
 
       const targetId = newContentId || doc(collection(db, 'videos')).id;
+      const safeManualThumb = sanitizeSafeThumbnailUrl(dataToSave.thumbnailUrl);
+      if (safeManualThumb) {
+        dataToSave.thumbnailUrl = safeManualThumb;
+      } else {
+        const firstVideoUrl =
+          (Array.isArray(dataToSave.videoUrls)
+            ? dataToSave.videoUrls.find((u: unknown) => typeof u === 'string' && u.trim().length > 0)
+            : '') || '';
+        if (firstVideoUrl) {
+          try {
+            const mirrored = await mirrorYouTubeThumbnailToCloudinary(firstVideoUrl, targetId);
+            if (mirrored?.secure_url) {
+              dataToSave.thumbnailUrl = mirrored.secure_url;
+            }
+          } catch (thumbErr) {
+            console.warn('Auto YouTube thumbnail mirror skipped:', thumbErr);
+          }
+        }
+      }
+
       await setDoc(doc(db, 'videos', targetId), dataToSave);
+      await syncVideoCatalogEntry(db, targetId, dataToSave).catch((catErr) =>
+        console.warn('Video catalog create sync warning:', catErr)
+      );
       
       setNewContentId(doc(collection(db, 'videos')).id);
       setNewContent({ 
@@ -638,6 +1200,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         videoUrls: [''], 
         pdfText: '', 
         pdfSolution: '', 
+        thumbnailUrl: '',
         term: '1', 
         order: (newContent.order || 0) + 1, 
         isFree: false, 
@@ -647,7 +1210,8 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       });
       toast.success('تمت إضافة المحتوى بنجاح');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'videos');
+      const classified = reportFirestoreListenerError(err, OperationType.CREATE, 'videos');
+      toast.error(classified.userMessage || 'تعذرت إضافة المحتوى');
     } finally {
       setLoading(false);
     }
@@ -675,11 +1239,35 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       }
 
       const { id, ...dataWithoutId } = dataToSave;
+      const safeManualThumb = sanitizeSafeThumbnailUrl(dataWithoutId.thumbnailUrl);
+      if (safeManualThumb) {
+        dataWithoutId.thumbnailUrl = safeManualThumb;
+      } else {
+        const firstVideoUrl =
+          (Array.isArray(dataWithoutId.videoUrls)
+            ? dataWithoutId.videoUrls.find((u: unknown) => typeof u === 'string' && u.trim().length > 0)
+            : '') || String(dataWithoutId.videoUrl || '').trim();
+        if (firstVideoUrl) {
+          try {
+            const mirrored = await mirrorYouTubeThumbnailToCloudinary(firstVideoUrl, id);
+            if (mirrored?.secure_url) {
+              dataWithoutId.thumbnailUrl = mirrored.secure_url;
+            }
+          } catch (thumbErr) {
+            console.warn('Auto YouTube thumbnail mirror on update skipped:', thumbErr);
+          }
+        }
+      }
+
       await updateDoc(doc(db, 'videos', id), dataWithoutId);
+      await syncVideoCatalogEntry(db, id, dataWithoutId).catch((catErr) =>
+        console.warn('Video catalog update sync warning:', catErr)
+      );
       toast.success('تم تحديث المحتوى بنجاح');
       setEditingContent(null);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'videos');
+      const classified = reportFirestoreListenerError(err, OperationType.UPDATE, 'videos');
+      toast.error(classified.userMessage || 'تعذر تحديث المحتوى');
     } finally {
       setLoading(false);
     }
@@ -689,48 +1277,132 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
     setLoading(true);
     try {
       await deleteDoc(doc(db, 'videos', id));
+      await deleteVideoCatalogEntry(db, id).catch((catErr) =>
+        console.warn('Video catalog delete sync warning:', catErr)
+      );
       toast.success('تم حذف المحتوى بنجاح');
       setPendingDelete(null);
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, 'videos');
-      toast.error('حدث خطأ أثناء الحذف');
+      const classified = reportFirestoreListenerError(err, OperationType.DELETE, 'videos');
+      toast.error(classified.userMessage || 'حدث خطأ أثناء الحذف');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleConfirmReceipt = async (receiptId: string, userId: string) => {
+  const handleQuickClassifyContent = async (
+    item: any,
+    updates: { trimester?: string; order?: number }
+  ) => {
+    if (!item?.id) return;
+    const nextTrimester = updates.trimester !== undefined ? updates.trimester : String(item.trimester ?? '').trim();
+    const parsedOrder = updates.order !== undefined
+      ? updates.order
+      : getPostOrderNumber(item);
+    const nextOrder = parsedOrder && parsedOrder > 0 ? parsedOrder : 1;
+
+    const payload: Record<string, any> = {
+      updatedAt: serverTimestamp(),
+    };
+    if (updates.trimester !== undefined) payload.trimester = nextTrimester;
+    if (updates.order !== undefined) payload.order = nextOrder;
+
+    if (item.type === 'assignment' || item.type === 'synthesis') {
+      const typeLabel = item.type === 'assignment' ? 'فرض مراقبة' : 'فرض تأليفي';
+      const modelNum = item.modelNumber || '1';
+      const trimesterNum = nextTrimester === '1' || nextTrimester === '2' || nextTrimester === '3' ? nextTrimester : '1';
+      payload.trimester = trimesterNum;
+      payload.order = nextOrder;
+      payload.title = `${typeLabel} رقم ${nextOrder} - الثلاثي ${trimesterNum} (نموذج ${modelNum})`;
+    } else if (item.type === 'exercise') {
+      const topicsLabel = Array.isArray(item.topics)
+        ? item.topics.filter((t: string) => typeof t === 'string' && t.trim()).join(' / ')
+        : '';
+      if (!topicsLabel) {
+        payload.title = `سلسلة تمارين: رقم ${nextOrder}`;
+      }
+    }
+
+    setUpdatingContentGovernanceId(item.id);
+    try {
+      await updateDoc(doc(db, 'videos', item.id), payload);
+      await syncVideoCatalogEntry(db, item.id, { ...item, ...payload }).catch((catErr) =>
+        console.warn('Video catalog quick classify sync warning:', catErr)
+      );
+      toast.success('تم تحديث تصنيف المنشور بنجاح');
+    } catch (err) {
+      const classified = reportFirestoreListenerError(err, OperationType.UPDATE, 'videos');
+      toast.error(classified.userMessage || 'تعذر تحديث تصنيف المنشور');
+    } finally {
+      setUpdatingContentGovernanceId(null);
+    }
+  };
+
+  const processReceiptLocallyViaAdmin = async (
+    receiptId: string,
+    action: 'approve' | 'reject',
+    rejectionReason?: string
+  ) => {
+    const receiptRef = doc(db, 'receipts', receiptId);
+    const receiptSnap = await getDoc(receiptRef);
+    if (!receiptSnap.exists()) {
+      throw new Error('الوصل غير موجود');
+    }
+
+    if (action === 'reject') {
+      await updateDoc(receiptRef, {
+        status: 'rejected',
+        rejectionReason: rejectionReason || 'الوصل غير واضح أو المعلومات غير متطابقة',
+        rejectedAt: serverTimestamp(),
+      });
+      return;
+    }
+
+    const receipt = receiptSnap.data() || {};
+    const planName = receipt.planName || receipt.plan || 'اشتراك';
+    const planPrice = String(receipt.price || receipt.amount || '0');
+    const planId = receipt.planId || receipt.plan || 'general';
+    const expiryDateStr = getPlanExpiryDate(planId).toISOString();
+
+    await updateDoc(receiptRef, {
+      status: 'approved',
+      approvedAt: serverTimestamp(),
+    });
+
+    await activateSubscriptionWithLinkedUsers({
+      userId: receipt.userId,
+      planId,
+      planName,
+      planPrice,
+      expiryDateStr,
+      paymentMethod: receipt.paymentMethod,
+      explicitParentId: receipt.parentId,
+    });
+
+    await syncEntitlementsFromFirestore();
+  };
+
+  const handleConfirmReceipt = async (receiptId: string, _userId: string) => {
     setLoading(true);
     try {
-      const receipt = data.receipts.find(r => r.id === receiptId);
-      if (!receipt) throw new Error('Receipt not found');
-
-      const planName = receipt.planName || receipt.plan || 'اشتراك';
-      const planPrice = receipt.price || receipt.amount || '0';
-      const planId = receipt.planId || receipt.plan || 'general';
-
-      // 1. Update Receipt status
-      await updateDoc(doc(db, 'receipts', receiptId), { 
-        status: 'approved',
-        approvedAt: serverTimestamp()
-      });
-
-      // 2. Activate subscription for user & synchronize with linked parent/children
-      const expiryDate = getPlanExpiryDate(planId);
-      await activateSubscriptionWithLinkedUsers({
-        userId,
-        planId,
-        planName,
-        planPrice,
-        paymentMethod: receipt.paymentMethod,
-        expiryDateStr: expiryDate.toISOString(),
-        explicitParentId: receipt.parentId
-      });
+      try {
+        const processReceiptFn = httpsCallable<
+          { receiptId: string; action: 'approve' | 'reject'; rejectionReason?: string },
+          { success: boolean }
+        >(functions, 'adminProcessReceipt');
+        await processReceiptFn({ receiptId, action: 'approve' });
+      } catch (fnErr: any) {
+        if (!isCloudFunctionUnavailableError(fnErr)) {
+          throw fnErr;
+        }
+        console.warn('adminProcessReceipt unavailable, using Admin Firestore fallback:', fnErr);
+        await processReceiptLocallyViaAdmin(receiptId, 'approve');
+      }
 
       toast.success('تم تفعيل الاشتراك وتعميمه على الحسابات المرتبطة بنجاح');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'receipts');
-      toast.error('حدث خطأ أثناء التفعيل');
+    } catch (err: any) {
+      console.error('Receipt approval error:', err);
+      toast.error(err?.message || 'حدث خطأ أثناء التفعيل');
     } finally {
       setLoading(false);
     }
@@ -739,16 +1411,29 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
   const handleRejectReceipt = async (receiptId: string, reason?: string) => {
     setLoading(true);
     try {
-      await updateDoc(doc(db, 'receipts', receiptId), { 
-        status: 'rejected',
-        rejectionReason: reason || 'الوصل غير واضح أو المعلومات غير متطابقة',
-        rejectedAt: serverTimestamp()
-      });
+      const safeReason = reason || 'الوصل غير واضح أو المعلومات غير متطابقة';
+      try {
+        const processReceiptFn = httpsCallable<
+          { receiptId: string; action: 'approve' | 'reject'; rejectionReason?: string },
+          { success: boolean }
+        >(functions, 'adminProcessReceipt');
+        await processReceiptFn({
+          receiptId,
+          action: 'reject',
+          rejectionReason: safeReason,
+        });
+      } catch (fnErr: any) {
+        if (!isCloudFunctionUnavailableError(fnErr)) {
+          throw fnErr;
+        }
+        console.warn('adminProcessReceipt unavailable for reject, using Admin Firestore fallback:', fnErr);
+        await processReceiptLocallyViaAdmin(receiptId, 'reject', safeReason);
+      }
       toast.success('تم رفض الوصل');
       setPendingDelete(null);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'receipts');
-      toast.error('حدث خطأ أثناء رفض الوصل');
+    } catch (err: any) {
+      console.error('Receipt reject error:', err);
+      toast.error(err?.message || 'حدث خطأ أثناء رفض الوصل');
     } finally {
       setLoading(false);
     }
@@ -761,9 +1446,8 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       toast.success('تم حذف المستخدم بنجاح');
       setPendingDelete(null);
     } catch (err) {
-      console.error('Error deleting user:', err);
-      toast.error('حدث خطأ أثناء الحذف');
-      handleFirestoreError(err, OperationType.DELETE, 'users');
+      const classified = reportFirestoreListenerError(err, OperationType.DELETE, `users/${userId}`);
+      toast.error(classified.userMessage || 'حدث خطأ أثناء الحذف');
     } finally {
       setLoading(false);
     }
@@ -786,12 +1470,17 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
 
       const batch = snap.docs.map(d => deleteDoc(d.ref));
       await Promise.all(batch);
+      if (collectionName === 'videos') {
+        const catalogSnap = await getDocs(collection(db, 'videoCatalog'));
+        await Promise.all(catalogSnap.docs.map(d => deleteDoc(d.ref)));
+      }
       
       addLog(`تم بنجاح حذف ${snap.size} سجل من ${label}.`);
       toast.success(`تم تصفير ${label} بنجاح`);
     } catch (err) {
       addLog(`خطأ في تصفير ${label}: ${err instanceof Error ? err.message : String(err)}`);
-      handleFirestoreError(err, OperationType.DELETE, collectionName);
+      const classified = reportFirestoreListenerError(err, OperationType.DELETE, collectionName);
+      toast.error(classified.userMessage || `تعذر تصفير ${label}`);
     } finally {
       setIsReseting(null);
       setPendingDelete(null);
@@ -815,8 +1504,8 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       }
       setPendingDelete(null);
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, 'maintenance');
-      toast.error('خطأ في عملية الصيانة');
+      const classified = reportFirestoreListenerError(err, OperationType.DELETE, 'maintenance');
+      toast.error(classified.userMessage || 'خطأ في عملية الصيانة');
     } finally {
       setLoading(false);
     }
@@ -836,10 +1525,28 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       toast.success('تم جدولة الحصة بنجاح');
       setNewSession({ teacherId: '', groupId: '', level: '', dateTime: '', meetLink: '', chapter: '', title: '', isFree: false });
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'teacherSessions');
+      const classified = reportFirestoreListenerError(err, OperationType.CREATE, 'teacherSessions');
+      toast.error(classified.userMessage || 'تعذرت جدولة الحصة');
     } finally {
       setLoading(false);
     }
+  };
+
+  const parseLocalDateInput = (value: string, endOfDay = false): Date | null => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || '').trim());
+    if (!match) {
+      const parsed = new Date(value);
+      if (isNaN(parsed.getTime())) return null;
+      if (endOfDay) parsed.setHours(23, 59, 59, 999);
+      else parsed.setHours(0, 0, 0, 0);
+      return parsed;
+    }
+    const year = Number(match[1]);
+    const month = Number(match[2]) - 1;
+    const day = Number(match[3]);
+    return endOfDay
+      ? new Date(year, month, day, 23, 59, 59, 999)
+      : new Date(year, month, day, 0, 0, 0, 0);
   };
 
   const handleGenerateWeeklySessions = async () => {
@@ -848,10 +1555,12 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       return;
     }
 
-    const start = new Date(generateStartDate);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(generateEndDate);
-    end.setHours(23, 59, 59, 999);
+    const start = parseLocalDateInput(generateStartDate, false);
+    const end = parseLocalDateInput(generateEndDate, true);
+    if (!start || !end) {
+      toast.error('صيغة تاريخ البدء أو الانتهاء غير صالحة');
+      return;
+    }
 
     if (start > end) {
       toast.error('تاريخ البدء يجب أن يكون قبل تاريخ الانتهاء');
@@ -888,9 +1597,10 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
 
       let generatedCount = 0;
       let skippedCount = 0;
+      const createdKeys = new Set<string>();
 
-      // Loop through each day in the range
-      let current = new Date(start);
+      // Loop through each calendar day strictly within [start, end]
+      let current = new Date(start.getFullYear(), start.getMonth(), start.getDate(), 0, 0, 0, 0);
       while (current <= end) {
         const currentDayNum = current.getDay();
         
@@ -900,22 +1610,43 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
           for (const schedItem of group.schedule) {
             const targetDayNum = daysMap[schedItem.day];
             if (targetDayNum === currentDayNum) {
-              const sessionDate = new Date(current);
-              const [hours, minutes] = schedItem.startTime.split(':');
-              sessionDate.setHours(parseInt(hours), parseInt(minutes), 0, 0);
-              
-              // Double check if already exists
-              const exists = data.teacherSessions.some(s => 
-                s.groupId === group.id && 
-                new Date(s.dateTime).toDateString() === sessionDate.toDateString() &&
-                s.dateTime.includes(schedItem.startTime)
+              const [hoursRaw, minutesRaw] = String(schedItem.startTime || '').split(':');
+              const parsedHour = Number.parseInt(hoursRaw, 10);
+              const parsedMinute = Number.parseInt(minutesRaw, 10);
+              if (!Number.isFinite(parsedHour) || !Number.isFinite(parsedMinute)) continue;
+
+              const sessionDate = new Date(
+                current.getFullYear(),
+                current.getMonth(),
+                current.getDate(),
+                parsedHour,
+                parsedMinute,
+                0,
+                0
               );
 
-              if (exists) {
+              if (sessionDate < start || sessionDate > end) continue;
+
+              const sessionKey = `${group.id}|${sessionDate.getFullYear()}-${sessionDate.getMonth()}-${sessionDate.getDate()}|${parsedHour}:${parsedMinute}`;
+              const existsInList = data.teacherSessions.some(s => {
+                if (s.groupId !== group.id || !s.dateTime) return false;
+                const existingDate = s.dateTime?.toDate ? s.dateTime.toDate() : new Date(s.dateTime);
+                if (isNaN(existingDate.getTime())) return false;
+                return (
+                  existingDate.getFullYear() === sessionDate.getFullYear() &&
+                  existingDate.getMonth() === sessionDate.getMonth() &&
+                  existingDate.getDate() === sessionDate.getDate() &&
+                  existingDate.getHours() === parsedHour &&
+                  existingDate.getMinutes() === parsedMinute
+                );
+              });
+
+              if (existsInList || createdKeys.has(sessionKey)) {
                 skippedCount++;
                 continue;
               }
 
+              createdKeys.add(sessionKey);
               await addDoc(collection(db, 'teacherSessions'), {
                 teacherId: group.teacherId || '',
                 groupId: group.id,
@@ -934,7 +1665,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
           }
         }
         
-        current.setDate(current.getDate() + 1);
+        current = new Date(current.getFullYear(), current.getMonth(), current.getDate() + 1, 0, 0, 0, 0);
       }
 
       addLog(`اكتمل التوليد: تم إنشاء ${generatedCount} حصة، وتخطي ${skippedCount} حصة موجودة مسبقاً.`);
@@ -946,12 +1677,75 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         toast.success(`اكتمل التوليد: تم إنشاء ${generatedCount} حصة جديدة بنجاح (${skippedCount > 0 ? `وتخطي ${skippedCount} موجودة مسبقاً` : 'بدون تكرار'})`);
       }
     } catch (err) {
-      console.error(err);
+      reportFirestoreListenerError(err, OperationType.CREATE, 'teacherSessions');
       addLog("خطأ أثناء توليد الحصص.");
       toast.error("فشل في توليد الحصص آلياً");
     } finally {
       setLoading(false);
     }
+  };
+
+  const completeSessionLocallyViaAdminTx = async (sessionId: string): Promise<{ isFree: boolean }> => {
+    const sessionRef = doc(db, 'teacherSessions', sessionId);
+    return runTransaction(db, async (tx) => {
+      const sessionSnap = await tx.get(sessionRef);
+      if (!sessionSnap.exists()) {
+        throw new Error('الحصة غير موجودة');
+      }
+
+      const sessionData = sessionSnap.data() || {};
+      if (sessionData.status === 'completed') {
+        throw new Error('تم إنهاء هذه الحصة واحتساب أرباحها مسبقاً');
+      }
+
+      const teacherId = typeof sessionData.teacherId === 'string' ? sessionData.teacherId.trim() : '';
+      const isFree = Boolean(sessionData.isFree);
+      if (!teacherId && !isFree) {
+        throw new Error('لا يوجد مدرس مرتبط بهذه الحصة؛ يرجى تعيين المدرس أولاً');
+      }
+
+      let walletRef: ReturnType<typeof doc> | null = null;
+      let walletData: Record<string, any> = {};
+      if (teacherId) {
+        walletRef = doc(db, 'wallets', teacherId);
+        const walletSnap = await tx.get(walletRef);
+        walletData = walletSnap.exists() ? (walletSnap.data() || {}) : {};
+      }
+
+      tx.update(sessionRef, {
+        status: 'completed',
+        completedAt: serverTimestamp(),
+      });
+
+      if (walletRef) {
+        const currentBalance = parseFloat(walletData.balance || '0') || 0;
+        const earnedTotal = parseFloat(walletData.earnedTotal || '0') || 0;
+        const earningAmount = isFree ? 0 : 30;
+
+        tx.set(
+          walletRef,
+          {
+            balance: String(currentBalance + earningAmount),
+            earnedTotal: String(earnedTotal + earningAmount),
+            lastUpdated: serverTimestamp(),
+            transactions: [
+              ...(Array.isArray(walletData.transactions) ? walletData.transactions : []),
+              {
+                type: 'earnings',
+                amount: earningAmount,
+                description: isFree
+                  ? `مقابل حصة مجانية (بدون معلوم): ${sessionData.title || sessionData.chapter || ''}`
+                  : `مقابل حصة مباشرة: ${sessionData.title || sessionData.chapter || ''}`,
+                date: new Date().toISOString(),
+              },
+            ],
+          },
+          { merge: true }
+        );
+      }
+
+      return { isFree };
+    });
   };
 
   const handleCompleteSession = async (sessionId: string) => {
@@ -960,104 +1754,139 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       const session = data.teacherSessions.find(s => s.id === sessionId);
       if (!session) return;
 
-      // 1. Update session status
-      await updateDoc(doc(db, 'teacherSessions', sessionId), {
-        status: 'completed',
-        completedAt: serverTimestamp()
-      });
+      const isFreeSession = Boolean(session.isFree);
+      const assignedTeacherId = typeof session.teacherId === 'string' ? session.teacherId.trim() : '';
+      if (!assignedTeacherId && !isFreeSession) {
+        toast.error('لا يوجد مدرس مرتبط بهذه الحصة؛ يرجى تعيين المدرس أولاً');
+        return;
+      }
 
-      // 2. Add 30 DT (or 0 DT if free) to teacher's wallet
-      const teacherId = session.teacherId;
-      const walletRef = doc(db, 'wallets', teacherId);
-      const walletSnap = data.wallets.find(w => w.id === teacherId);
-      
-      const currentBalance = parseFloat(walletSnap?.balance || '0');
-      const earnedTotal = parseFloat(walletSnap?.earnedTotal || '0');
-      
-      const isFree = !!session.isFree;
-      const earningAmount = isFree ? 0 : 30;
-      
-      await setDoc(walletRef, {
-        balance: (currentBalance + earningAmount).toString(),
-        earnedTotal: (earnedTotal + earningAmount).toString(),
-        lastUpdated: serverTimestamp(),
-        transactions: [
-          ...(walletSnap?.transactions || []),
-          {
-            type: 'earnings',
-            amount: earningAmount,
-            description: isFree 
-              ? `مقابل حصة مجانية (بدون معلوم): ${session.title || session.chapter}`
-              : `مقابل حصة مباشرة: ${session.title || session.chapter}`,
-            date: new Date().toISOString()
-          }
-        ]
-      }, { merge: true });
+      let completedAsFree = isFreeSession;
+      try {
+        const completeSessionFn = httpsCallable<{ sessionId: string }, { success: boolean }>(
+          functions,
+          'adminCompleteTeacherSession'
+        );
+        await completeSessionFn({ sessionId });
+      } catch (fnErr: any) {
+        const fnCode = String(fnErr?.code || '').toLowerCase();
+        const fnMsg = String(fnErr?.message || '').toLowerCase();
+        const isFunctionUnavailable =
+          fnCode === 'functions/internal' ||
+          fnCode === 'functions/unavailable' ||
+          fnCode === 'functions/not-found' ||
+          fnCode === 'functions/unimplemented' ||
+          fnMsg === 'internal' ||
+          fnMsg.includes('failed to fetch') ||
+          fnMsg.includes('network');
 
-      if (isFree) {
+        if (!isFunctionUnavailable) {
+          throw fnErr;
+        }
+
+        const localResult = await completeSessionLocallyViaAdminTx(sessionId);
+        completedAsFree = localResult.isFree;
+      }
+
+      if (completedAsFree) {
         toast.success('تم إنهاء الحصة بنجاح (حصة مجانية بدون معلوم)');
       } else {
         toast.success('تم إنهاء الحصة وإضافة 30 د لمحفظة المدرس');
       }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'teacherSessions');
-      toast.error('حدث خطأ أثناء إنهاء الحصة');
+    } catch (err: any) {
+      console.error('Complete session error:', err);
+      toast.error(err?.message || 'حدث خطأ أثناء إنهاء الحصة');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleProcessPayout = async (request: any) => {
-    setLoading(true);
-    try {
-      const walletRef = doc(db, 'wallets', request.teacherId);
-      const walletSnap = data.wallets.find(w => w.id === request.teacherId);
-      
-      const currentBalance = parseFloat(walletSnap?.balance || '0');
-      const currentPaid = parseFloat(walletSnap?.paid || '0');
-      const amount = parseFloat(request.amount);
-
-      if (currentBalance < amount) {
-        toast.error('الرصيد غير كافٍ في محفظة المدرس');
-        return;
+  const processPayoutLocallyViaAdminTx = async (requestId: string) => {
+    const reqRef = doc(db, 'payoutRequests', requestId);
+    await runTransaction(db, async (tx) => {
+      const reqSnap = await tx.get(reqRef);
+      if (!reqSnap.exists()) {
+        throw new Error('طلب السحب غير موجود');
+      }
+      const payout = reqSnap.data() || {};
+      if (payout.status !== 'pending') {
+        throw new Error('تمت معالجة هذا الطلب مسبقاً');
       }
 
-      // 1. Update Wallet
-      await updateDoc(walletRef, {
-        balance: (currentBalance - amount).toString(),
-        paid: (currentPaid + amount).toString(),
-        lastUpdated: serverTimestamp(),
-        transactions: [
-          ...(walletSnap?.transactions || []),
-          {
-            type: 'payout',
-            amount: amount,
-            description: `سحب مستحقات (طلب ID: ${request.id})`,
-            date: new Date().toISOString()
-          }
-        ]
-      });
+      const teacherId = typeof payout.teacherId === 'string' ? payout.teacherId.trim() : '';
+      if (!teacherId) {
+        throw new Error('معرف المدرس غير موجود في طلب السحب');
+      }
 
-      // 2. Update Request status
-      await updateDoc(doc(db, 'payoutRequests', request.id), {
+      const walletRef = doc(db, 'wallets', teacherId);
+      const walletSnap = await tx.get(walletRef);
+      const walletData = walletSnap.exists() ? walletSnap.data() || {} : {};
+
+      const currentBalance = parseFloat(walletData.balance || '0') || 0;
+      const currentPaid = parseFloat(walletData.paid || '0') || 0;
+      const amount = parseFloat(payout.amount || '0') || 0;
+
+      if (amount <= 0 || currentBalance < amount) {
+        throw new Error('الرصيد غير كافٍ في محفظة المدرس');
+      }
+
+      tx.set(
+        walletRef,
+        {
+          balance: String(currentBalance - amount),
+          paid: String(currentPaid + amount),
+          lastUpdated: serverTimestamp(),
+          transactions: [
+            ...(Array.isArray(walletData.transactions) ? walletData.transactions : []),
+            {
+              type: 'payout',
+              amount,
+              description: `سحب مستحقات (طلب ID: ${requestId})`,
+              date: new Date().toISOString(),
+            },
+          ],
+        },
+        { merge: true }
+      );
+
+      tx.update(reqRef, {
         status: 'paid',
-        paidAt: serverTimestamp()
+        paidAt: serverTimestamp(),
       });
 
-      // 3. Send Notification Message
-      await addDoc(collection(db, 'messages'), {
-        recipientId: request.teacherId,
+      const msgRef = doc(collection(db, 'messages'));
+      tx.set(msgRef, {
+        recipientId: teacherId,
         title: 'تم تحويل مستحقاتك ✅',
         content: `تمت معالجة طلب سحب الأرباح الخاص بك بنجاح بمبلغ ${amount} د.ت. شكراً لجهودك!`,
         type: 'success',
         isRead: false,
-        createdAt: serverTimestamp()
+        createdAt: serverTimestamp(),
       });
+    });
+  };
+
+  const handleProcessPayout = async (request: any) => {
+    setLoading(true);
+    try {
+      try {
+        const processPayoutFn = httpsCallable<{ requestId: string }, { success: boolean }>(
+          functions,
+          'adminProcessPayout'
+        );
+        await processPayoutFn({ requestId: request.id });
+      } catch (fnErr: any) {
+        if (!isCloudFunctionUnavailableError(fnErr)) {
+          throw fnErr;
+        }
+        console.warn('adminProcessPayout unavailable, using Admin Firestore fallback:', fnErr);
+        await processPayoutLocallyViaAdminTx(request.id);
+      }
 
       toast.success('تمت معالجة الدفع وإرسال إشعار للمدرس');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'payoutRequests');
-      toast.error('حدث خطأ أثناء معالجة الدفع');
+    } catch (err: any) {
+      console.error('Process payout error:', err);
+      toast.error(err?.message || 'حدث خطأ أثناء معالجة الدفع');
     } finally {
       setLoading(false);
     }
@@ -1070,7 +1899,8 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       toast.success('تم حذف الحصة بنجاح');
       setPendingDelete(null);
     } catch (err) { 
-      handleFirestoreError(err, OperationType.DELETE, 'teacherSessions'); 
+      const classified = reportFirestoreListenerError(err, OperationType.DELETE, `teacherSessions/${id}`);
+      toast.error(classified.userMessage || 'تعذر حذف الحصة');
     } finally {
       setLoading(false);
     }
@@ -1247,7 +2077,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                     </option>
                   ))}
                 </select>
-                <p className="text-[11px] text-gray-400 font-bold pr-2">سيتم ربط حساب التلميذ فوراً بالولي المختار عند الإنشاء ومزامنة الاشتراكات تلقائياً.</p>
+                <p className="text-[11px] text-gray-400 font-bold pr-2">سيتم ربط حساب التلميذ بالولي المختار عند الإنشاء دون تفعيل الاشتراك تلقائياً.</p>
               </div>
             </>
           )}
@@ -1277,7 +2107,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                     </option>
                   ))}
                 </select>
-                <p className="text-[11px] text-gray-400 font-bold pr-2">سيتم ربط حساب الولي فوراً بالتلميذ المختار عند الإنشاء ومزامنة الاشتراكات تلقائياً.</p>
+                <p className="text-[11px] text-gray-400 font-bold pr-2">سيتم ربط حساب الولي بالتلميذ المختار عند الإنشاء دون تفعيل الاشتراك تلقائياً.</p>
               </div>
             </>
           )}
@@ -1302,7 +2132,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
 
           <div className="md:col-span-2 lg:col-span-3 flex justify-end">
             <button disabled={loading} type="submit" className="px-12 py-4 rounded-2xl bg-emerald-600 text-white font-black text-sm shadow-xl shadow-emerald-900/20 hover:scale-105 transition-all flex items-center gap-2">
-              {loading ? <Loader2 className="animate-spin" /> : <Save size={18} />} إنشاء الحساب وتفعيله
+              {loading ? <Loader2 className="animate-spin" /> : <Save size={18} />} إنشاء الحساب
             </button>
           </div>
         </form>
@@ -1311,17 +2141,220 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
   );
 
   const renderContentManager = () => {
+    const isExamClassifiedTab = contentTypeFilter === 'assignment' || contentTypeFilter === 'synthesis';
+    const isClassifiedTab = CLASSIFIED_CONTENT_TYPES.has(contentTypeFilter);
+    const searchLower = contentSearch.trim().toLowerCase();
+
     const filteredContent = data.content.filter(item => {
       const displayTitle = (item.type === 'summer_review' || item.type === 'introductory_session') ? formatContentTitle(item) :
                          (item.type === 'lesson' ? item.title : 
                          item.type === 'exercise' ? `سلسلة تمارين - ${item.topics?.join(', ')}` : 
                          `${item.type === 'assignment' ? 'فرض مراقبة' : 'فرض تأليفي'} - نموذج ${item.modelNumber}`);
+      const searchableText = [
+        displayTitle || '',
+        item.title || '',
+        item.order ? `رقم ${item.order} العدد ${item.order}` : '',
+        item.type !== 'exercise' && item.trimester ? getTrimesterArabicLabel(String(item.trimester)) : ''
+      ].join(' ').toLowerCase();
       
-      const matchesSearch = (displayTitle || '').toLowerCase().includes(contentSearch.toLowerCase());
+      const matchesSearch = !searchLower || searchableText.includes(searchLower);
       const matchesLevel = contentLevelFilter === 'all' || item.level === contentLevelFilter;
       const matchesType = contentTypeFilter === 'all' || item.type === contentTypeFilter;
       return matchesSearch && matchesLevel && matchesType;
     }).sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+
+    const assignmentTotal = data.content.filter(c => c.type === 'assignment').length;
+    const synthesisTotal = data.content.filter(c => c.type === 'synthesis').length;
+    const exerciseTotal = data.content.filter(c => c.type === 'exercise').length;
+
+    const trimesterCounts = isExamClassifiedTab ? {
+      all: filteredContent.length,
+      '1': filteredContent.filter(c => getPostTrimesterBucket(c) === '1').length,
+      '2': filteredContent.filter(c => getPostTrimesterBucket(c) === '2').length,
+      '3': filteredContent.filter(c => getPostTrimesterBucket(c) === '3').length,
+      unassigned: filteredContent.filter(c => getPostTrimesterBucket(c) === 'unassigned').length,
+    } : null;
+
+    const trimesterFilteredContent = isExamClassifiedTab
+      ? filteredContent.filter(item =>
+          contentTrimesterFilter === 'all' || getPostTrimesterBucket(item) === contentTrimesterFilter
+        )
+      : filteredContent;
+
+    const availableOrderNumbers = isClassifiedTab
+      ? Array.from(
+          new Set(
+            trimesterFilteredContent
+              .map(c => getPostOrderNumber(c))
+              .filter((n): n is number => n !== null)
+          )
+        ).sort((a, b) => a - b)
+      : [];
+
+    const unnumberedCount = isClassifiedTab
+      ? trimesterFilteredContent.filter(c => getPostOrderNumber(c) === null).length
+      : 0;
+
+    const classifiedContent = isClassifiedTab
+      ? trimesterFilteredContent.filter(item => {
+          if (contentNumberFilter === 'all') return true;
+          const ord = getPostOrderNumber(item);
+          if (contentNumberFilter === 'unnumbered') return ord === null;
+          return ord !== null && String(ord) === contentNumberFilter;
+        })
+      : filteredContent;
+
+    const handleSelectTypeFilter = (nextType: string) => {
+      setContentTypeFilter(nextType);
+      setContentTrimesterFilter('all');
+      setContentNumberFilter('all');
+    };
+
+    const renderContentCard = (c: any) => {
+      const displayTitle = (c.type === 'summer_review' || c.type === 'introductory_session') ? formatContentTitle(c) :
+                         (c.type === 'lesson' ? c.title : 
+                         c.type === 'exercise' ? `سلسلة تمارين - ${c.topics?.join(', ')}` : 
+                         `${c.type === 'assignment' ? 'فرض مراقبة' : 'فرض تأليفي'} - نموذج ${c.modelNumber}`);
+      const hasTrimesterClassification = c.type === 'assignment' || c.type === 'synthesis';
+      const isClassifiedItem = CLASSIFIED_CONTENT_TYPES.has(c.type);
+      const itemTrimester = getPostTrimesterBucket(c);
+      const itemOrder = getPostOrderNumber(c);
+      const isSavingGovernance = updatingContentGovernanceId === c.id;
+      const selectableNumbers = Array.from(
+        new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ...(itemOrder ? [itemOrder] : [])])
+      ).sort((a, b) => a - b);
+
+      return (
+        <motion.div 
+          layout
+          initial={{ opacity: 0, scale: 0.9 }}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={{ opacity: 0, scale: 0.9 }}
+          key={c.id} 
+          className="bg-white rounded-[32px] border border-gray-100 p-6 shadow-sm hover:shadow-xl hover:shadow-blue-900/5 transition-all group relative overflow-hidden flex flex-col"
+        >
+          <div className="mb-4 flex items-center justify-between gap-2 flex-wrap">
+            <span className={cn(
+              "px-3 py-1 rounded-full text-[0.6rem] font-black uppercase tracking-wider",
+              c.type === 'lesson' ? 'bg-blue-50 text-blue-600' : 
+              c.type === 'assignment' ? 'bg-amber-50 text-amber-600' : 
+              c.type === 'synthesis' ? 'bg-red-50 text-red-600' : 
+              c.type === 'summer_review' ? 'bg-indigo-50 text-indigo-600' : 
+              c.type === 'introductory_session' ? 'bg-purple-50 text-purple-600' : 'bg-emerald-50 text-emerald-600'
+            )}>
+              {c.type === 'lesson' ? 'درس' : 
+              c.type === 'assignment' ? 'فرض مراقبة' : 
+              c.type === 'synthesis' ? 'فرض تأليفي' : 
+              c.type === 'summer_review' ? 'مراجعة صيفية' : 
+              c.type === 'introductory_session' ? 'حصص تمهيدية' : 'سلسلة تمارين'}
+            </span>
+            <div className="flex items-center gap-1 text-[0.6rem] font-black text-gray-400">
+              <Tag size={10} className="text-blue-dark/40" />
+              <span className="text-blue-dark/60">
+                {c.category === 'algebra' ? 'جبر' : 
+                 c.category === 'geometry' ? 'هندسة' : 
+                 c.category === 'stats' ? 'إحصاءات واحتمالات' : 'عام'}
+              </span>
+              <span className="mx-1 opacity-20">|</span>
+              <Layers size={12} />
+              <span>سنة {c.level}</span>
+            </div>
+            <span className={cn(
+              "px-2 py-0.5 rounded-lg text-[0.6rem] font-black",
+              c.isFree ? "bg-emerald-100 text-emerald-700" : "bg-blue-dark/5 text-blue-dark/40"
+            )}>
+              {c.isFree ? 'مجاني' : 'مدفوع'}
+            </span>
+          </div>
+
+          <h4 className="text-sm font-black text-blue-dark mb-3 line-clamp-2 min-h-[2.5rem]">
+            {displayTitle}
+          </h4>
+
+          {isClassifiedItem && (
+            <div className="mb-4 space-y-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {hasTrimesterClassification && (
+                  <span className={cn(
+                    "px-2.5 py-1 rounded-lg text-[0.62rem] font-black border",
+                    itemTrimester === 'unassigned'
+                      ? "bg-amber-50 text-amber-700 border-amber-200"
+                      : "bg-blue-50/70 text-blue-dark border-blue-100"
+                  )}>
+                    {getTrimesterArabicLabel(itemTrimester)}
+                  </span>
+                )}
+                <span className={cn(
+                  "px-2.5 py-1 rounded-lg text-[0.62rem] font-black border",
+                  itemOrder === null
+                    ? "bg-amber-50 text-amber-700 border-amber-200"
+                    : "bg-gray-50 text-gray-700 border-gray-200"
+                )}>
+                  {itemOrder !== null ? `العدد ${itemOrder}` : 'بدون عدد'}
+                </span>
+                {hasTrimesterClassification && c.modelNumber && (
+                  <span className="px-2.5 py-1 rounded-lg text-[0.62rem] font-black bg-slate-50 text-slate-600 border border-slate-200">
+                    نموذج {c.modelNumber}
+                  </span>
+                )}
+              </div>
+
+              <div className={cn(
+                "grid gap-2 rounded-2xl bg-gray-50/80 p-2 border border-gray-100",
+                hasTrimesterClassification ? "grid-cols-2" : "grid-cols-1"
+              )}>
+                {hasTrimesterClassification && (
+                  <select
+                    aria-label="تصنيف الثلاثي الدراسي"
+                    disabled={isSavingGovernance}
+                    value={itemTrimester === 'unassigned' ? '' : itemTrimester}
+                    onChange={(e) => {
+                      if (!e.target.value) return;
+                      handleQuickClassifyContent(c, { trimester: e.target.value });
+                    }}
+                    className="w-full rounded-xl bg-white px-2.5 py-1.5 text-[0.65rem] font-black text-blue-dark border border-gray-100 outline-none focus:ring-1 focus:ring-blue-brand disabled:opacity-60"
+                  >
+                    {itemTrimester === 'unassigned' && <option value="">اختر الثلاثي...</option>}
+                    <option value="1">الثلاثي الأول</option>
+                    <option value="2">الثلاثي الثاني</option>
+                    <option value="3">الثلاثي الثالث</option>
+                  </select>
+                )}
+                <select
+                  aria-label="تصنيف العدد"
+                  disabled={isSavingGovernance}
+                  value={itemOrder !== null ? String(itemOrder) : ''}
+                  onChange={(e) => {
+                    if (!e.target.value) return;
+                    handleQuickClassifyContent(c, { order: Number(e.target.value) });
+                  }}
+                  className="w-full rounded-xl bg-white px-2.5 py-1.5 text-[0.65rem] font-black text-blue-dark border border-gray-100 outline-none focus:ring-1 focus:ring-blue-brand disabled:opacity-60"
+                >
+                  {itemOrder === null && <option value="">اختر العدد...</option>}
+                  {selectableNumbers.map(num => (
+                    <option key={num} value={String(num)}>العدد {num}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center gap-4 border-t border-gray-50 pt-4 mt-auto">
+            <div className="flex-1 flex items-center gap-2">
+              <button onClick={() => setEditingContent(c)} className="p-2 rounded-xl bg-gray-50 text-blue-dark hover:bg-blue-dark hover:text-white transition-all">
+                <Edit size={14} />
+              </button>
+              <button onClick={() => setPendingDelete({ id: c.id, label: displayTitle, type: 'generic', coll: 'videos' })} className="p-2 rounded-xl bg-gray-50 text-red-500 hover:bg-red-500 hover:text-white transition-all">
+                <Trash2 size={14} />
+              </button>
+              {isSavingGovernance && (
+                <Loader2 size={14} className="animate-spin text-blue-brand mr-auto" />
+              )}
+            </div>
+          </div>
+        </motion.div>
+      );
+    };
 
     return (
       <div className="space-y-8 animate-in fade-in duration-500 pb-20">
@@ -1334,6 +2367,34 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
               <h2 className="text-3xl font-black text-blue-dark">إدارة المحتوى</h2>
               <p className="text-gray-400 font-bold text-sm">نظم الدروس والفروض لكل المستويات</p>
             </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
+            <button
+              type="button"
+              disabled={isSyncingThumbnails || data.content.length === 0}
+              onClick={handleSyncAllVideoThumbnails}
+              className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-2xl border border-amber-200 bg-amber-50 text-amber-800 hover:bg-gold-brand hover:text-blue-dark text-xs font-black transition-all disabled:opacity-50"
+            >
+              {isSyncingThumbnails ? (
+                <Loader2 size={15} className="animate-spin" />
+              ) : (
+                <ImageIcon size={15} />
+              )}
+              <span>
+                {isSyncingThumbnails
+                  ? `جاري جلب الصور (${thumbSyncProgress.done}/${thumbSyncProgress.total})`
+                  : 'جلب صور الفيديوهات'}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={isSyncingCatalog || data.content.length === 0}
+              onClick={handleManualCatalogSync}
+              className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-2xl border border-blue-100 bg-blue-50 text-blue-brand hover:bg-blue-brand hover:text-white text-xs font-black transition-all disabled:opacity-50"
+            >
+              <RefreshCw size={15} className={isSyncingCatalog ? 'animate-spin' : ''} />
+              <span>{isSyncingCatalog ? 'جاري مزامنة الفهرس...' : 'مزامنة فهرس الدروس'}</span>
+            </button>
           </div>
         </div>
 
@@ -1395,7 +2456,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                 {(newContent.type === 'assignment' || newContent.type === 'synthesis') && (
                   <>
                     <div className="space-y-2">
-                      <label className="text-xs font-black text-gray-400 uppercase pr-2">الثلاثي *</label>
+                      <label className="text-xs font-black text-gray-400 uppercase pr-2">الثلاثي الدراسي *</label>
                       <select value={newContent.trimester} onChange={e => setNewContent({...newContent, trimester: e.target.value})} className="w-full rounded-2xl bg-gray-50 border-none px-6 py-4 text-sm font-bold outline-none ring-1 ring-gray-100">
                         <option value="1">الثلاثي الأول</option>
                         <option value="2">الثلاثي الثاني</option>
@@ -1476,8 +2537,8 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                  <div className="space-y-2">
-                    <label className="text-xs font-black text-gray-400 uppercase pr-2">{newContent.type === 'summer_review' ? 'رقم المحور' : newContent.type === 'introductory_session' ? 'رقم الحصة' : (newContent.type === 'lesson' ? 'رقم الدرس' : 'رقم')}</label>
-                    <input type="number" value={newContent.order} onChange={e => setNewContent({...newContent, order: parseInt(e.target.value)})} className="w-full rounded-2xl bg-gray-50 border-none px-6 py-4 text-sm font-bold outline-none ring-1 ring-gray-100" />
+                    <label className="text-xs font-black text-gray-400 uppercase pr-2">{newContent.type === 'summer_review' ? 'رقم المحور' : newContent.type === 'introductory_session' ? 'رقم الحصة' : (newContent.type === 'lesson' ? 'رقم الدرس' : 'العدد (الرقم)')}</label>
+                    <input type="number" min={1} value={newContent.order} onChange={e => setNewContent({...newContent, order: parseInt(e.target.value) || 1})} className="w-full rounded-2xl bg-gray-50 border-none px-6 py-4 text-sm font-bold outline-none ring-1 ring-gray-100" />
                  </div>
                  <div className="space-y-2">
                     <label className="text-xs font-black text-gray-400 uppercase pr-2">حالة المحتوى</label>
@@ -1529,6 +2590,52 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                 </div>
               </div>
 
+              {/* Thumbnail Upload / Mirror Section */}
+              <div className="rounded-3xl border border-gray-100 bg-gray-50/60 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <label className="text-xs font-black text-blue-dark uppercase">الصورة المصغّرة للدرس (Thumbnail)</label>
+                    <p className="text-[0.7rem] font-bold text-gray-400 mt-0.5">
+                      تُحفظ تلقائياً في Cloudinary عند النشر إذا كان هناك رابط يوتيوب، أو يمكنك رفع غلاف مخصّص.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={uploading.thumb}
+                      onClick={() => handleMirrorSingleThumbnail(newContentId, newContent.videoUrls, undefined, false)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 hover:bg-gold-brand hover:text-blue-dark text-xs font-black transition-colors disabled:opacity-60"
+                    >
+                      {uploading.thumb ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                      <span>جلب من يوتيوب</span>
+                    </button>
+                    <label className={cn("inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-dark text-white text-xs font-black cursor-pointer transition-colors hover:bg-blue-brand", uploading.thumb && "opacity-60 cursor-not-allowed")}>
+                      {uploading.thumb ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
+                      <span>رفع صورة</span>
+                      <input type="file" accept="image/*" disabled={uploading.thumb} className="hidden" onChange={(e) => handleThumbnailUpload(e)} />
+                    </label>
+                  </div>
+                </div>
+                {sanitizeSafeThumbnailUrl(newContent.thumbnailUrl) && (
+                  <div className="flex items-center gap-3 pt-1">
+                    <img
+                      src={sanitizeSafeThumbnailUrl(newContent.thumbnailUrl)}
+                      alt="معاينة الصورة المصغرة"
+                      referrerPolicy="no-referrer"
+                      className="h-14 w-24 rounded-xl object-cover border border-gray-200"
+                    />
+                    <span className="text-xs font-bold text-emerald-700">تم تجهيز صورة مصغّرة آمنة</span>
+                    <button
+                      type="button"
+                      onClick={() => setNewContent({ ...newContent, thumbnailUrl: '' })}
+                      className="mr-auto text-xs font-black text-red-500 hover:underline"
+                    >
+                      إزالة
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <button disabled={loading} type="submit" className="w-full py-5 rounded-3xl bg-blue-dark text-white font-black text-lg shadow-2xl flex items-center justify-center gap-3">
                 {loading ? <Loader2 className="animate-spin" /> : <Save size={20} />} نشر المحتوى الآن
               </button>
@@ -1536,6 +2643,39 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
           </div>
         ) : (
           <div className="space-y-6">
+            {/* Post Type Governance Tabs inside Manage Posts */}
+            <div className="flex flex-wrap gap-2">
+              {[
+                { id: 'all', label: 'كل المنشورات', count: data.content.length },
+                { id: 'assignment', label: 'فروض مراقبة', count: assignmentTotal },
+                { id: 'synthesis', label: 'فروض تأليفية', count: synthesisTotal },
+                { id: 'exercise', label: 'سلاسل تمارين', count: exerciseTotal },
+              ].map((tab) => {
+                const active = contentTypeFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => handleSelectTypeFilter(tab.id)}
+                    className={cn(
+                      "px-5 py-3 rounded-2xl text-xs font-black transition-all flex items-center gap-2 border",
+                      active
+                        ? "bg-blue-dark text-white border-blue-dark shadow-md"
+                        : "bg-white text-gray-600 border-gray-100 hover:bg-gray-50"
+                    )}
+                  >
+                    <span>{tab.label}</span>
+                    <span className={cn(
+                      "px-2 py-0.5 rounded-lg text-[0.65rem]",
+                      active ? "bg-white/15 text-white" : "bg-gray-100 text-gray-500"
+                    )}>
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
             <div className="bg-white p-6 rounded-[32px] border border-gray-100 shadow-sm flex flex-col md:flex-row gap-4 items-center">
               <div className="relative flex-1 w-full">
                 <Search className="absolute right-4 top-1/2 -translate-y-1/2 text-gray-300" size={18} />
@@ -1554,7 +2694,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                   <option value="8">السنة 8</option>
                   <option value="9">السنة 9</option>
                 </select>
-                <select value={contentTypeFilter} onChange={e => setContentTypeFilter(e.target.value)} className="px-6 py-4 rounded-2xl bg-gray-50 border-none text-xs font-black outline-none ring-1 ring-gray-100">
+                <select value={contentTypeFilter} onChange={e => handleSelectTypeFilter(e.target.value)} className="px-6 py-4 rounded-2xl bg-gray-50 border-none text-xs font-black outline-none ring-1 ring-gray-100">
                   <option value="all">كل الأنواع</option>
                   <option value="lesson">دروس</option>
                   <option value="assignment">فروض مراقبة</option>
@@ -1566,75 +2706,264 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              <AnimatePresence mode="popLayout">
-                {filteredContent.map((c) => {
-                  const displayTitle = (c.type === 'summer_review' || c.type === 'introductory_session') ? formatContentTitle(c) :
-                                     (c.type === 'lesson' ? c.title : 
-                                     c.type === 'exercise' ? `سلسلة تمارين - ${c.topics?.join(', ')}` : 
-                                     `${c.type === 'assignment' ? 'فرض مراقبة' : 'فرض تأليفي'} - نموذج ${c.modelNumber}`);
-                  return (
-                    <motion.div 
-                      layout
-                      initial={{ opacity: 0, scale: 0.9 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      exit={{ opacity: 0, scale: 0.9 }}
-                      key={c.id} 
-                      className="bg-white rounded-[32px] border border-gray-100 p-6 shadow-sm hover:shadow-xl hover:shadow-blue-900/5 transition-all group relative overflow-hidden"
+            {isClassifiedTab && (
+              <div className="bg-white p-5 rounded-[28px] border border-gray-100 shadow-sm space-y-4">
+                {isExamClassifiedTab && trimesterCounts && (
+                  <div className="space-y-2">
+                    <div className="text-[0.7rem] font-black text-gray-400">التصنيف حسب الثلاثي الدراسي</div>
+                    <div className="flex flex-wrap gap-2">
+                      {[
+                        { id: 'all' as const, label: 'كل الثلاثيات', count: trimesterCounts.all },
+                        { id: '1' as const, label: 'الثلاثي الأول', count: trimesterCounts['1'] },
+                        { id: '2' as const, label: 'الثلاثي الثاني', count: trimesterCounts['2'] },
+                        { id: '3' as const, label: 'الثلاثي الثالث', count: trimesterCounts['3'] },
+                        ...(trimesterCounts.unassigned > 0
+                          ? [{ id: 'unassigned' as const, label: 'غير مصنف (بدون ثلاثي)', count: trimesterCounts.unassigned }]
+                          : []),
+                      ].map((tTab) => {
+                        const active = contentTrimesterFilter === tTab.id;
+                        return (
+                          <button
+                            key={tTab.id}
+                            type="button"
+                            onClick={() => {
+                              setContentTrimesterFilter(tTab.id);
+                              setContentNumberFilter('all');
+                            }}
+                            className={cn(
+                              "px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 border",
+                              active
+                                ? "bg-blue-brand text-white border-blue-brand shadow-sm"
+                                : tTab.id === 'unassigned'
+                                ? "bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100"
+                                : "bg-gray-50 text-gray-600 border-gray-100 hover:bg-gray-100"
+                            )}
+                          >
+                            <span>{tTab.label}</span>
+                            <span className={cn(
+                              "px-1.5 py-0.5 rounded-md text-[0.62rem]",
+                              active ? "bg-white/20 text-white" : "bg-white text-gray-500"
+                            )}>
+                              {tTab.count}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className={cn("space-y-2", isExamClassifiedTab && "border-t border-gray-100 pt-3")}>
+                  <div className="text-[0.7rem] font-black text-gray-400">التصنيف حسب العدد</div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setContentNumberFilter('all')}
+                      className={cn(
+                        "px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 border",
+                        contentNumberFilter === 'all'
+                          ? "bg-blue-dark text-white border-blue-dark shadow-sm"
+                          : "bg-gray-50 text-gray-600 border-gray-100 hover:bg-gray-100"
+                      )}
                     >
-                      <div className="mb-4 flex items-center justify-between">
-                        <span className={cn(
-                          "px-3 py-1 rounded-full text-[0.6rem] font-black uppercase tracking-wider",
-                          c.type === 'lesson' ? 'bg-blue-50 text-blue-600' : 
-                          c.type === 'assignment' ? 'bg-amber-50 text-amber-600' : 
-                          c.type === 'synthesis' ? 'bg-red-50 text-red-600' : 
-                          c.type === 'summer_review' ? 'bg-indigo-50 text-indigo-600' : 
-                          c.type === 'introductory_session' ? 'bg-purple-50 text-purple-600' : 'bg-emerald-50 text-emerald-600'
-                        )}>
-                          {c.type === 'lesson' ? 'درس' : 
-                          c.type === 'assignment' ? 'فرض مراقبة' : 
-                          c.type === 'synthesis' ? 'فرض تأليفي' : 
-                          c.type === 'summer_review' ? 'مراجعة صيفية' : 
-                          c.type === 'introductory_session' ? 'حصص تمهيدية' : 'سلسلة تمارين'}
-                        </span>
-                        <div className="flex items-center gap-1 text-[0.6rem] font-black text-gray-400">
-                          <Tag size={10} className="text-blue-dark/40" />
-                          <span className="text-blue-dark/60">
-                            {c.category === 'algebra' ? 'جبر' : 
-                             c.category === 'geometry' ? 'هندسة' : 
-                             c.category === 'stats' ? 'إحصاءات واحتمالات' : 'عام'}
+                      <span>كل الأعداد</span>
+                      <span className={cn(
+                        "px-1.5 py-0.5 rounded-md text-[0.62rem]",
+                        contentNumberFilter === 'all' ? "bg-white/15 text-white" : "bg-white text-gray-500"
+                      )}>
+                        {trimesterFilteredContent.length}
+                      </span>
+                    </button>
+                    {availableOrderNumbers.map((num) => {
+                      const numCount = trimesterFilteredContent.filter(c => getPostOrderNumber(c) === num).length;
+                      const active = contentNumberFilter === String(num);
+                      return (
+                        <button
+                          key={num}
+                          type="button"
+                          onClick={() => setContentNumberFilter(String(num))}
+                          className={cn(
+                            "px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 border",
+                            active
+                              ? "bg-blue-dark text-white border-blue-dark shadow-sm"
+                              : "bg-gray-50 text-gray-600 border-gray-100 hover:bg-gray-100"
+                          )}
+                        >
+                          <span>العدد {num}</span>
+                          <span className={cn(
+                            "px-1.5 py-0.5 rounded-md text-[0.62rem]",
+                            active ? "bg-white/15 text-white" : "bg-white text-gray-500"
+                          )}>
+                            {numCount}
                           </span>
-                          <span className="mx-1 opacity-20">|</span>
-                          <Layers size={12} />
-                          <span>سنة {c.level}</span>
-                        </div>
+                        </button>
+                      );
+                    })}
+                    {unnumberedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setContentNumberFilter('unnumbered')}
+                        className={cn(
+                          "px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 border",
+                          contentNumberFilter === 'unnumbered'
+                            ? "bg-amber-600 text-white border-amber-600 shadow-sm"
+                            : "bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100"
+                        )}
+                      >
+                        <span>بدون عدد</span>
                         <span className={cn(
-                          "px-2 py-0.5 rounded-lg text-[0.6rem] font-black",
-                          c.isFree ? "bg-emerald-100 text-emerald-700" : "bg-blue-dark/5 text-blue-dark/40"
+                          "px-1.5 py-0.5 rounded-md text-[0.62rem]",
+                          contentNumberFilter === 'unnumbered' ? "bg-white/20 text-white" : "bg-white text-amber-700"
                         )}>
-                          {c.isFree ? 'مجاني' : 'مدفوع'}
+                          {unnumberedCount}
                         </span>
-                      </div>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
 
-                      <h4 className="text-sm font-black text-blue-dark mb-4 line-clamp-2 min-h-[2.5rem]">
-                        {displayTitle}
-                      </h4>
+            {isClassifiedTab ? (
+              classifiedContent.length === 0 ? (
+                <div className="bg-white rounded-[32px] border border-gray-100 p-12 text-center space-y-4">
+                  <p className="text-sm font-black text-gray-400">لا توجد منشورات مطابقة للتصنيف المحدد حالياً</p>
+                  {((isExamClassifiedTab && contentTrimesterFilter !== 'all') || contentNumberFilter !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContentTrimesterFilter('all');
+                        setContentNumberFilter('all');
+                      }}
+                      className="px-5 py-2.5 rounded-xl bg-blue-50 text-blue-dark text-xs font-black hover:bg-blue-100 transition-all"
+                    >
+                      {isExamClassifiedTab ? 'عرض كل الثلاثيات والأعداد' : 'عرض كل الأعداد'}
+                    </button>
+                  )}
+                </div>
+              ) : isExamClassifiedTab ? (
+                <div className="space-y-8">
+                  {(['1', '2', '3', 'unassigned'] as const).map((trimesterKey) => {
+                    const trimesterItems = classifiedContent.filter(
+                      item => getPostTrimesterBucket(item) === trimesterKey
+                    );
+                    if (trimesterItems.length === 0) return null;
 
-                      <div className="flex items-center gap-4 border-t border-gray-50 pt-4 mt-auto">
-                        <div className="flex-1 flex items-center gap-2">
-                          <button onClick={() => setEditingContent(c)} className="p-2 rounded-xl bg-gray-50 text-blue-dark hover:bg-blue-dark hover:text-white transition-all">
-                            <Edit size={14} />
-                          </button>
-                          <button onClick={() => setPendingDelete({ id: c.id, label: displayTitle, type: 'generic', coll: 'videos' })} className="p-2 rounded-xl bg-gray-50 text-red-500 hover:bg-red-500 hover:text-white transition-all">
-                            <Trash2 size={14} />
-                          </button>
+                    const orderKeys = Array.from(
+                      new Set(
+                        trimesterItems.map(item => {
+                          const ord = getPostOrderNumber(item);
+                          return ord !== null ? String(ord) : 'unnumbered';
+                        })
+                      )
+                    ).sort((a, b) => {
+                      if (a === 'unnumbered') return 1;
+                      if (b === 'unnumbered') return -1;
+                      return Number(a) - Number(b);
+                    });
+
+                    return (
+                      <div key={trimesterKey} className="space-y-4">
+                        <div className="flex items-center justify-between px-2">
+                          <div className="flex items-center gap-3">
+                            <span className={cn(
+                              "px-4 py-1.5 rounded-xl text-xs font-black border",
+                              trimesterKey === 'unassigned'
+                                ? "bg-amber-50 text-amber-700 border-amber-200"
+                                : "bg-blue-dark text-white border-blue-dark"
+                            )}>
+                              {getTrimesterArabicLabel(trimesterKey)}
+                            </span>
+                            <span className="text-xs font-bold text-gray-400">
+                              ({trimesterItems.length} منشور)
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="space-y-5">
+                          {orderKeys.map((orderKey) => {
+                            const orderItems = trimesterItems
+                              .filter(item => {
+                                const ord = getPostOrderNumber(item);
+                                return (ord !== null ? String(ord) : 'unnumbered') === orderKey;
+                              })
+                              .sort((a, b) => Number(a.modelNumber || 0) - Number(b.modelNumber || 0));
+
+                            return (
+                              <div key={`${trimesterKey}-${orderKey}`} className="bg-gray-50/70 rounded-[32px] border border-gray-100 p-5 space-y-4">
+                                <div className="flex items-center justify-between px-1">
+                                  <div className="flex items-center gap-2">
+                                    <span className="px-3 py-1 rounded-lg bg-white border border-gray-200 text-xs font-black text-blue-dark">
+                                      {orderKey === 'unnumbered' ? 'بدون عدد محدد' : `العدد ${orderKey}`}
+                                    </span>
+                                    <span className="text-[0.7rem] font-bold text-gray-400">
+                                      ({orderItems.length})
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                                  <AnimatePresence mode="popLayout">
+                                    {orderItems.map(renderContentCard)}
+                                  </AnimatePresence>
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
-                    </motion.div>
-                  );
-                })}
-              </AnimatePresence>
-            </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {Array.from(
+                    new Set(
+                      classifiedContent.map(item => {
+                        const ord = getPostOrderNumber(item);
+                        return ord !== null ? String(ord) : 'unnumbered';
+                      })
+                    )
+                  )
+                    .sort((a, b) => {
+                      if (a === 'unnumbered') return 1;
+                      if (b === 'unnumbered') return -1;
+                      return Number(a) - Number(b);
+                    })
+                    .map((orderKey) => {
+                      const orderItems = classifiedContent.filter(item => {
+                        const ord = getPostOrderNumber(item);
+                        return (ord !== null ? String(ord) : 'unnumbered') === orderKey;
+                      });
+
+                      return (
+                        <div key={`exercise-${orderKey}`} className="bg-gray-50/70 rounded-[32px] border border-gray-100 p-5 space-y-4">
+                          <div className="flex items-center justify-between px-1">
+                            <div className="flex items-center gap-2">
+                              <span className="px-3 py-1 rounded-lg bg-white border border-gray-200 text-xs font-black text-blue-dark">
+                                {orderKey === 'unnumbered' ? 'بدون عدد محدد' : `العدد ${orderKey}`}
+                              </span>
+                              <span className="text-[0.7rem] font-bold text-gray-400">
+                                ({orderItems.length})
+                              </span>
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                            <AnimatePresence mode="popLayout">
+                              {orderItems.map(renderContentCard)}
+                            </AnimatePresence>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                <AnimatePresence mode="popLayout">
+                  {filteredContent.map(renderContentCard)}
+                </AnimatePresence>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -2024,7 +3353,8 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       });
       toast.success('تم إنشاء المجموعة بنجاح');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'groups');
+      const classified = reportFirestoreListenerError(err, OperationType.WRITE, 'groups');
+      toast.error(classified.userMessage || 'تعذر إنشاء المجموعة');
     } finally {
       setLoading(false);
     }
@@ -2041,11 +3371,31 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         })
       );
       await Promise.all(batch);
+      await syncEntitlementsFromFirestore();
       toast.success(`تم نقل ${selectedUsers.length} تلميذ إلى مجموعة ${bulkActionGroup} بنجاح`);
       setSelectedUsers([]);
       setBulkActionGroup('');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'users');
+      const classified = reportFirestoreListenerError(err, OperationType.UPDATE, 'users');
+      toast.error(classified.userMessage || 'تعذر نقل التلاميذ');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRemoveStudentFromGroup = async (studentId: string, studentLabel: string) => {
+    setLoading(true);
+    try {
+      await updateDoc(doc(db, 'users', studentId), {
+        group: '',
+        updatedAt: serverTimestamp()
+      });
+      await syncEntitlementsFromFirestore();
+      toast.success(`تمت إزالة التلميذ ${studentLabel} من المجموعة بنجاح`);
+      setPendingDelete(null);
+    } catch (err) {
+      console.error('Remove student from group error:', err);
+      toast.error('حدث خطأ أثناء محاولة إزالة التلميذ');
     } finally {
       setLoading(false);
     }
@@ -2063,7 +3413,8 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       setEditingGroup(null);
       toast.success('تم تحديث المجموعة بنجاح');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'groups');
+      const classified = reportFirestoreListenerError(err, OperationType.WRITE, 'groups');
+      toast.error(classified.userMessage || 'تعذر تحديث المجموعة');
     } finally {
       setLoading(false);
     }
@@ -2254,26 +3605,68 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         : (planObj ? planObj.price : '40');
       const paymentMethod = editingUser.paymentMethod || 'direct';
 
-      let editedPhone = editingUser.phone ? editingUser.phone.trim() : '';
-      if (editedPhone) {
-        let cleaned = editedPhone.replace(/[^\d+]/g, '');
-        if (cleaned.startsWith('00')) {
-          cleaned = '+' + cleaned.slice(2);
+      const rawEditedPhone = editingUser.phone ? editingUser.phone.trim() : '';
+      const editedPhone = rawEditedPhone ? normalizePhoneClient(rawEditedPhone, '+216') : '';
+      if (rawEditedPhone && !editedPhone) {
+        toast.error('صيغة رقم الهاتف غير صحيحة');
+        setLoading(false);
+        return;
+      }
+      const originalNormalizedPhone = originalUser?.phone
+        ? normalizePhoneClient(String(originalUser.phone), '+216') || String(originalUser.phone).trim()
+        : '';
+
+      let shouldUpdatePhoneInFirestore = false;
+      if (editedPhone !== originalNormalizedPhone) {
+        try {
+          const updatePhoneFn = httpsCallable<
+            { targetUid: string; phone: string; countryDialCode: string },
+            { success: boolean; phone: string }
+          >(functions, 'adminUpdateUserPhone');
+          await updatePhoneFn({
+            targetUid: editingUser.id,
+            phone: editedPhone,
+            countryDialCode: '+216',
+          });
+        } catch (fnErr: any) {
+          if (!isCloudFunctionUnavailableError(fnErr)) {
+            throw fnErr;
+          }
+          console.warn('adminUpdateUserPhone unavailable, updating phone directly in Firestore:', fnErr);
+          if (editedPhone) {
+            const phoneVariants = buildClientPhoneVariants(rawEditedPhone, '+216');
+            const editedDigits = editedPhone.replace(/[^\d]/g, '');
+            const inMemDup = data.users.some(
+              (u) =>
+                u.id !== editingUser.id &&
+                (u.phoneKey === editedDigits ||
+                  (typeof u.phone === 'string' &&
+                    normalizePhoneClient(u.phone, '+216') === editedPhone))
+            );
+            if (inMemDup) {
+              toast.error('رقم الهاتف مسجّل مسبقاً لحساب آخر');
+              setLoading(false);
+              return;
+            }
+            if (phoneVariants.length > 0) {
+              const dupSnap = await getDocs(
+                query(collection(db, 'users'), where('phone', 'in', phoneVariants), limit(5))
+              );
+              if (dupSnap.docs.some((d) => d.id !== editingUser.id)) {
+                toast.error('رقم الهاتف مسجّل مسبقاً لحساب آخر');
+                setLoading(false);
+                return;
+              }
+            }
+          }
+          shouldUpdatePhoneInFirestore = true;
         }
-        if (/^\d{8}$/.test(cleaned)) {
-          cleaned = '+216' + cleaned;
-        }
-        if (/^216\d{8}$/.test(cleaned)) {
-          cleaned = '+' + cleaned;
-        }
-        editedPhone = cleaned;
       }
 
       const updatePayload: any = {
         firstName: editingUser.firstName,
         lastName: editingUser.lastName,
         displayName: `${editingUser.firstName} ${editingUser.lastName}`.trim(),
-        phone: editedPhone,
         userType: editingUser.userType,
         level: editingUser.level || '',
         subject: editingUser.subject || '',
@@ -2284,6 +3677,10 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         subscriptionExpiry: editingUser.subscriptionExpiry || null,
         updatedAt: serverTimestamp()
       };
+      if (shouldUpdatePhoneInFirestore) {
+        updatePayload.phone = editedPhone;
+        updatePayload.phoneKey = editedPhone ? editedPhone.replace(/[^\d]/g, '') : '';
+      }
 
       if (editingUser.userType === 'student') {
         const parentFirst = (editingUser.parentFirstName || '').trim();
@@ -2309,6 +3706,24 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       }
 
       await updateDoc(doc(db, 'users', editingUser.id), updatePayload);
+
+      if (originalUser && originalUser.userType !== editingUser.userType) {
+        try {
+          const setUserRoleFn = httpsCallable<
+            { targetUid: string; newRole: string },
+            { success: boolean; role: string }
+          >(functions, 'adminSetUserRole');
+          await setUserRoleFn({
+            targetUid: editingUser.id,
+            newRole: editingUser.userType,
+          });
+        } catch (fnErr: any) {
+          if (!isCloudFunctionUnavailableError(fnErr)) {
+            throw fnErr;
+          }
+          console.warn('adminSetUserRole unavailable, Firestore userType updated directly:', fnErr);
+        }
+      }
 
       if (editingUser.subscriptionStatus === 'active' && editingUser.userType !== 'teacher' && editingUser.userType !== 'admin') {
         const expiryStr = editingUser.subscriptionExpiry || getPlanExpiryDate(planId).toISOString();
@@ -2394,9 +3809,14 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       }
 
       setEditingUser(null);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error updating user:', err);
-      toast.error('حدث خطأ أثناء تحديث البيانات');
+      const code = String(err?.code || '');
+      if (code === 'functions/already-exists' || code === 'functions/invalid-argument' || code === 'functions/permission-denied') {
+        toast.error(err?.message || 'حدث خطأ أثناء تحديث البيانات');
+      } else {
+        toast.error('حدث خطأ أثناء تحديث البيانات');
+      }
     } finally {
       setLoading(false);
     }
@@ -3679,18 +5099,13 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                                 <div key={student.id} className="flex items-center justify-between p-2 rounded-xl bg-gray-50 hover:bg-gray-100/70 transition-all">
                                   <span className="text-xs font-bold text-blue-dark truncate max-w-[120px]">{student.displayName}</span>
                                   <button
-                                    onClick={async () => {
-                                      if (confirm(`هل أنت متأكد من إزالة التلميذ ${student.displayName} من المجموعة؟`)) {
-                                        try {
-                                          await updateDoc(doc(db, 'users', student.id), {
-                                            group: '',
-                                            updatedAt: serverTimestamp()
-                                          });
-                                          toast.success(`تمت إزالة التلميذ ${student.displayName} بنجاح`);
-                                        } catch (err) {
-                                          toast.error('حدث خطأ أثناء محاولة إزالة التلميذ');
-                                        }
-                                      }
+                                    type="button"
+                                    onClick={() => {
+                                      setPendingDelete({
+                                        id: student.id,
+                                        label: student.displayName || `${student.firstName || ''} ${student.lastName || ''}`.trim() || 'التلميذ',
+                                        type: 'removeFromGroup'
+                                      });
                                     }}
                                     className="p-1 rounded-lg text-red-400 hover:text-red-600 hover:bg-red-50 transition-colors shrink-0"
                                     title="حذف من المجموعة"
@@ -4116,116 +5531,482 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                 </form>
              </div>
 
-             {/* Scheduled Sessions List */}
-             <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                {data.teacherSessions.length > 0 ? (
-                  data.teacherSessions
-                    .sort((a, b) => {
-                      const getTime = (d: any) => {
-                        if (!d) return 0;
-                        try {
-                          const date = new Date(d);
-                          return isNaN(date.getTime()) ? 0 : date.getTime();
-                        } catch (e) { return 0; }
-                      };
-                      return getTime(b.dateTime) - getTime(a.dateTime);
-                    })
-                    .map(s => (
-                    <div key={s.id} className="bg-white p-6 rounded-[32px] border border-gray-100 shadow-sm relative group overflow-hidden flex flex-col justify-between min-h-[250px]">
-                      <div>
-                        <div className="mb-4 flex items-center justify-between gap-2 flex-wrap">
-                          <div className="flex gap-1.5 flex-wrap">
-                            <span className={cn(
-                              "px-2 py-0.5 rounded-full text-[0.55rem] font-black uppercase tracking-wider",
-                              s.isFree ? 'bg-emerald-50 text-emerald-600 border border-emerald-200' : 'bg-blue-50 text-blue-brand border border-blue-100'
-                            )}>
-                              {s.isFree ? '🔓 مجانية' : '🔒 مدفوعة'}
-                            </span>
-                            <span className={cn(
-                              "px-2 py-0.5 rounded-full text-[0.55rem] font-black uppercase tracking-wider",
-                              s.status === 'completed' ? 'bg-emerald-50 text-emerald-600 animate-pulse' : 'bg-amber-50 text-amber-600'
-                            )}>
-                              {s.status === 'completed' ? 'تمت بنجاح' : 'جاري التنفيذ'}
-                            </span>
-                          </div>
-                          <button 
-                            onClick={() => setPendingDelete({ id: s.id, label: s.title || 'حصة', type: 'generic', coll: 'teacherSessions' })}
-                            className="p-2 text-gray-300 hover:text-red-500 transition-colors"
-                          >
-                             <Trash2 size={14} />
-                          </button>
-                        </div>
-                        <h4 className="font-black text-blue-dark mb-1 truncate" title={s.title}>{s.title || 'حصة بدون عنوان'}</h4>
-                        <p className="text-[0.65rem] font-bold text-gray-400 mb-4">{s.groupName} • {formatDate(s.dateTime)}</p>
-                      </div>
-                      
-                      <div>
-                        {s.status !== 'completed' && (
-                          <div className="space-y-2">
-                            {(() => {
-                               const sessionTime = s.dateTime?.toDate ? s.dateTime.toDate().getTime() : new Date(s.dateTime).getTime();
-                               const now = Date.now();
-                               const fifteenMinutesInMs = 15 * 60 * 1000;
-                               const canJoin = now >= (sessionTime - fifteenMinutesInMs);
-                               
-                               if (canJoin) {
+             {/* Scheduled Sessions Organized by Level & Period (المستوى والمدة) */}
+             {(() => {
+               const SCHEDULED_LEVEL_ORDER = ['7', '8', '9', '1sec', '2sec', '3sec', '4sec'];
+               const SCHEDULED_LEVELS_MAP: Record<string, string> = {
+                 '7': 'السنة السابعة أساسي',
+                 '8': 'السنة الثامنة أساسي',
+                 '9': 'السنة التاسعة أساسي',
+                 '1sec': 'الأولى ثانوي',
+                 '2sec': 'الثانية ثانوي',
+                 '3sec': 'الثالثة ثانوي',
+                 '4sec': 'الرابعة ثانوي (باكالوريا)',
+                 unassigned: 'غير محدد المستوى',
+               };
+
+               const getSessionDateObj = (d: any): Date | null => {
+                 if (!d) return null;
+                 try {
+                   const parsed = d?.toDate ? d.toDate() : new Date(d);
+                   return isNaN(parsed.getTime()) ? null : parsed;
+                 } catch {
+                   return null;
+                 }
+               };
+
+               const resolveSessionLevel = (s: any): string => {
+                 const direct = typeof s?.level === 'string' ? s.level.trim() : '';
+                 if (direct) return direct;
+                 const groupLevel = data.groups.find(g => g.id === s?.groupId)?.level;
+                 return typeof groupLevel === 'string' && groupLevel.trim() ? groupLevel.trim() : 'unassigned';
+               };
+
+               const now = new Date();
+               const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+               const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+               const dayFromMonday = (now.getDay() + 6) % 7;
+               const startOfCurrentWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayFromMonday, 0, 0, 0, 0);
+               const endOfCurrentWeek = new Date(startOfCurrentWeek.getFullYear(), startOfCurrentWeek.getMonth(), startOfCurrentWeek.getDate() + 6, 23, 59, 59, 999);
+               const startOfNextWeek = new Date(startOfCurrentWeek.getFullYear(), startOfCurrentWeek.getMonth(), startOfCurrentWeek.getDate() + 7, 0, 0, 0, 0);
+               const endOfNextWeek = new Date(startOfNextWeek.getFullYear(), startOfNextWeek.getMonth(), startOfNextWeek.getDate() + 6, 23, 59, 59, 999);
+               const startOfCurrentMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+               const endOfCurrentMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+
+               const customStart = scheduledCustomStartDate ? parseLocalDateInput(scheduledCustomStartDate, false) : null;
+               const customEnd = scheduledCustomEndDate ? parseLocalDateInput(scheduledCustomEndDate, true) : null;
+
+               const matchesPeriod = (s: any, period: typeof scheduledPeriodFilter): boolean => {
+                 if (period === 'all') return true;
+                 const d = getSessionDateObj(s.dateTime);
+                 if (!d) return false;
+                 const t = d.getTime();
+                 if (period === 'today') return t >= startOfToday.getTime() && t <= endOfToday.getTime();
+                 if (period === 'week') return t >= startOfCurrentWeek.getTime() && t <= endOfCurrentWeek.getTime();
+                 if (period === 'month') return t >= startOfCurrentMonth.getTime() && t <= endOfCurrentMonth.getTime();
+                 if (period === 'upcoming') return t >= startOfToday.getTime();
+                 if (period === 'past') return t < startOfToday.getTime();
+                 if (period === 'custom') {
+                   if (customStart && t < customStart.getTime()) return false;
+                   if (customEnd && t > customEnd.getTime()) return false;
+                   return true;
+                 }
+                 return true;
+               };
+
+               const getSessionDurationBucket = (d: Date | null): { key: string; label: string; sortOrder: number; isPast?: boolean } => {
+                 if (!d) {
+                   return { key: 'unscheduled', label: 'بدون تاريخ محدد', sortOrder: 9999999999999 };
+                 }
+                 const t = d.getTime();
+                 if (t >= startOfToday.getTime() && t <= endOfToday.getTime()) {
+                   return { key: 'today', label: 'اليوم', sortOrder: 1 };
+                 }
+                 if (t > endOfToday.getTime() && t <= endOfCurrentWeek.getTime()) {
+                   return { key: 'this_week', label: 'باقي هذا الأسبوع', sortOrder: 2 };
+                 }
+                 if (t >= startOfNextWeek.getTime() && t <= endOfNextWeek.getTime()) {
+                   return { key: 'next_week', label: 'الأسبوع القادم', sortOrder: 3 };
+                 }
+                 if (t > endOfNextWeek.getTime()) {
+                   const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+                   const monthLabel = d.toLocaleDateString('ar-TN', { month: 'long', year: 'numeric' });
+                   return { key: `month-${ym}`, label: monthLabel, sortOrder: 100 + d.getFullYear() * 100 + d.getMonth() };
+                 }
+                 return { key: 'past', label: 'حصص سابقة', sortOrder: 9000000000, isPast: true };
+               };
+
+               const sortLevels = (levels: string[]) =>
+                 [...levels].sort((a, b) => {
+                   if (a === 'unassigned') return 1;
+                   if (b === 'unassigned') return -1;
+                   const idxA = SCHEDULED_LEVEL_ORDER.indexOf(a);
+                   const idxB = SCHEDULED_LEVEL_ORDER.indexOf(b);
+                   if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+                   if (idxA !== -1) return -1;
+                   if (idxB !== -1) return 1;
+                   return a.localeCompare(b);
+                 });
+
+               const allLevelsInSessions = sortLevels(
+                 Array.from(new Set(data.teacherSessions.map(resolveSessionLevel)))
+               );
+
+               const levelFilteredSessions = data.teacherSessions.filter(
+                 s => scheduledLevelFilter === 'all' || resolveSessionLevel(s) === scheduledLevelFilter
+               );
+
+               const periodCounts = {
+                 all: levelFilteredSessions.length,
+                 today: levelFilteredSessions.filter(s => matchesPeriod(s, 'today')).length,
+                 week: levelFilteredSessions.filter(s => matchesPeriod(s, 'week')).length,
+                 month: levelFilteredSessions.filter(s => matchesPeriod(s, 'month')).length,
+                 upcoming: levelFilteredSessions.filter(s => matchesPeriod(s, 'upcoming')).length,
+                 past: levelFilteredSessions.filter(s => matchesPeriod(s, 'past')).length,
+               };
+
+               const filteredScheduledSessions = levelFilteredSessions.filter(s =>
+                 matchesPeriod(s, scheduledPeriodFilter)
+               );
+
+               const groupedLevels = sortLevels(
+                 Array.from(new Set(filteredScheduledSessions.map(resolveSessionLevel)))
+               );
+
+               const renderScheduledSessionCard = (s: any) => {
+                 const resolvedLevel = resolveSessionLevel(s);
+                 return (
+                   <div key={s.id} className="bg-white p-6 rounded-[32px] border border-gray-100 shadow-sm relative group overflow-hidden flex flex-col justify-between min-h-[250px]">
+                     <div>
+                       <div className="mb-4 flex items-center justify-between gap-2 flex-wrap">
+                         <div className="flex gap-1.5 flex-wrap">
+                           <span className={cn(
+                             "px-2 py-0.5 rounded-full text-[0.55rem] font-black uppercase tracking-wider",
+                             s.isFree ? 'bg-emerald-50 text-emerald-600 border border-emerald-200' : 'bg-blue-50 text-blue-brand border border-blue-100'
+                           )}>
+                             {s.isFree ? '🔓 مجانية' : '🔒 مدفوعة'}
+                           </span>
+                           <span className={cn(
+                             "px-2 py-0.5 rounded-full text-[0.55rem] font-black uppercase tracking-wider",
+                             s.status === 'completed' ? 'bg-emerald-50 text-emerald-600 animate-pulse' : 'bg-amber-50 text-amber-600'
+                           )}>
+                             {s.status === 'completed' ? 'تمت بنجاح' : 'جاري التنفيذ'}
+                           </span>
+                           <span className="px-2 py-0.5 rounded-full text-[0.55rem] font-black bg-purple-50 text-purple-700 border border-purple-100">
+                             {SCHEDULED_LEVELS_MAP[resolvedLevel] || `السنة ${resolvedLevel}`}
+                           </span>
+                         </div>
+                         <button 
+                           onClick={() => setPendingDelete({ id: s.id, label: s.title || 'حصة', type: 'generic', coll: 'teacherSessions' })}
+                           className="p-2 text-gray-300 hover:text-red-500 transition-colors"
+                         >
+                            <Trash2 size={14} />
+                         </button>
+                       </div>
+                       <h4 className="font-black text-blue-dark mb-1 truncate" title={s.title}>{s.title || 'حصة بدون عنوان'}</h4>
+                       <p className="text-[0.65rem] font-bold text-gray-400 mb-4">{s.groupName} • {formatDate(s.dateTime)}</p>
+                     </div>
+                     
+                     <div>
+                       {s.status !== 'completed' && (
+                         <div className="space-y-2">
+                           {(() => {
+                              const sessionDate = getSessionDateObj(s.dateTime);
+                              const sessionTime = sessionDate ? sessionDate.getTime() : 0;
+                              const nowMs = Date.now();
+                              const fifteenMinutesInMs = 15 * 60 * 1000;
+                              const canJoin = Boolean(sessionDate) && nowMs >= (sessionTime - fifteenMinutesInMs);
+                              
+                              if (canJoin) {
+                                return (
+                                  <a 
+                                    href={s.meetLink} 
+                                    target="_blank" 
+                                    rel="noopener noreferrer"
+                                    onClick={async () => {
+                                      try {
+                                        await addDoc(collection(db, 'attendance'), {
+                                          userId: user.uid,
+                                          userName: userData.displayName || 'Admin',
+                                          userType: 'admin',
+                                          groupId: s.groupId,
+                                          groupName: s.groupName,
+                                          meetLink: s.meetLink,
+                                          timestamp: serverTimestamp()
+                                        });
+                                      } catch (e) {
+                                        reportFirestoreListenerError(e, OperationType.CREATE, 'attendance');
+                                      }
+                                    }}
+                                    className="w-full flex items-center justify-center gap-2 py-3 rounded-xl bg-blue-dark text-white text-[0.7rem] font-black shadow-lg shadow-blue-500/20 hover:scale-[1.02] transition-all"
+                                  >
+                                    <Video size={16} />
+                                    <span>الالتحاق بالحصة المباشرة</span>
+                                  </a>
+                                );
+                              } else {
+                                return (
+                                  <div className="w-full py-3 rounded-xl bg-gray-50 border border-gray-100 text-gray-400 text-[0.65rem] font-black flex items-center justify-center gap-2">
+                                    <Lock size={14} />
+                                    <span>الرابط سيتفعل قبل 15 دقيقة</span>
+                                  </div>
+                                );
+                              }
+                           })()}
+
+                           <button 
+                             onClick={() => handleCompleteSession(s.id)}
+                             disabled={loading}
+                             className="w-full py-2.5 rounded-xl bg-emerald-600 text-white text-[0.65rem] font-black shadow-lg shadow-emerald-900/10 hover:bg-emerald-700 transition-all"
+                           >
+                             {s.isFree ? 'تأكيد إتمام الحصة المجانية (بدون معلوم)' : 'تأكيد الإتمام (دفع 30 د.ت للمربي)'}
+                           </button>
+                         </div>
+                       )}
+                       {s.status === 'completed' && (
+                         <div className="flex items-center justify-center gap-2 text-[0.65rem] font-black text-emerald-600 bg-emerald-50 py-2.5 rounded-xl">
+                           <CheckCircle size={14} /> تمت وحصل المربي على مستحقاته
+                         </div>
+                       )}
+                     </div>
+                   </div>
+                 );
+               };
+
+               return (
+                 <div className="space-y-6">
+                   {/* Level & Period Filter Controls */}
+                   <div className="bg-white p-6 rounded-[32px] border border-gray-100 shadow-sm space-y-5">
+                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                       <div>
+                         <h3 className="text-lg font-black text-blue-dark">الحصص المجدولة</h3>
+                         <p className="text-xs font-bold text-gray-400">
+                           منظمة ومقسمة حسب المستوى الدراسي والمدة الزمنية ({filteredScheduledSessions.length} من أصل {data.teacherSessions.length} حصة)
+                         </p>
+                       </div>
+                       {(scheduledLevelFilter !== 'all' || scheduledPeriodFilter !== 'all' || scheduledCustomStartDate || scheduledCustomEndDate) && (
+                         <button
+                           type="button"
+                           onClick={() => {
+                             setScheduledLevelFilter('all');
+                             setScheduledPeriodFilter('all');
+                             setScheduledCustomStartDate('');
+                             setScheduledCustomEndDate('');
+                           }}
+                           className="px-4 py-2 rounded-xl bg-gray-100 text-blue-dark text-xs font-black hover:bg-gray-200 transition-all self-start sm:self-auto"
+                         >
+                           إعادة ضبط التصفية
+                         </button>
+                       )}
+                     </div>
+
+                     {/* Level Tabs */}
+                     <div className="space-y-2">
+                       <div className="text-[0.7rem] font-black text-gray-400 flex items-center gap-1.5">
+                         <Layers size={13} className="text-blue-brand" />
+                         <span>التصنيف حسب المستوى الدراسي</span>
+                       </div>
+                       <div className="flex flex-wrap gap-2">
+                         <button
+                           type="button"
+                           onClick={() => setScheduledLevelFilter('all')}
+                           className={cn(
+                             "px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 border",
+                             scheduledLevelFilter === 'all'
+                               ? "bg-blue-dark text-white border-blue-dark shadow-sm"
+                               : "bg-gray-50 text-gray-600 border-gray-100 hover:bg-gray-100"
+                           )}
+                         >
+                           <span>كل المستويات</span>
+                           <span className={cn(
+                             "px-1.5 py-0.5 rounded-md text-[0.62rem]",
+                             scheduledLevelFilter === 'all' ? "bg-white/15 text-white" : "bg-white text-gray-500"
+                           )}>
+                             {data.teacherSessions.length}
+                           </span>
+                         </button>
+                         {allLevelsInSessions.map(lvl => {
+                           const lvlCount = data.teacherSessions.filter(s => resolveSessionLevel(s) === lvl).length;
+                           const active = scheduledLevelFilter === lvl;
+                           return (
+                             <button
+                               key={lvl}
+                               type="button"
+                               onClick={() => setScheduledLevelFilter(lvl)}
+                               className={cn(
+                                 "px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 border",
+                                 active
+                                   ? "bg-blue-dark text-white border-blue-dark shadow-sm"
+                                   : "bg-gray-50 text-gray-600 border-gray-100 hover:bg-gray-100"
+                               )}
+                             >
+                               <span>{SCHEDULED_LEVELS_MAP[lvl] || `السنة ${lvl}`}</span>
+                               <span className={cn(
+                                 "px-1.5 py-0.5 rounded-md text-[0.62rem]",
+                                 active ? "bg-white/15 text-white" : "bg-white text-gray-500"
+                               )}>
+                                 {lvlCount}
+                               </span>
+                             </button>
+                           );
+                         })}
+                       </div>
+                     </div>
+
+                     {/* Duration / Period Tabs */}
+                     <div className="space-y-2 border-t border-gray-100 pt-4">
+                       <div className="text-[0.7rem] font-black text-gray-400 flex items-center gap-1.5">
+                         <Clock size={13} className="text-blue-brand" />
+                         <span>التصنيف حسب المدة / الفترة الزمنية</span>
+                       </div>
+                       <div className="flex flex-wrap gap-2">
+                         {[
+                           { id: 'all' as const, label: 'كل الفترات', count: periodCounts.all },
+                           { id: 'today' as const, label: 'اليوم', count: periodCounts.today },
+                           { id: 'week' as const, label: 'هذا الأسبوع', count: periodCounts.week },
+                           { id: 'month' as const, label: 'هذا الشهر', count: periodCounts.month },
+                           { id: 'upcoming' as const, label: 'الحصص القادمة', count: periodCounts.upcoming },
+                           { id: 'past' as const, label: 'الحصص السابقة', count: periodCounts.past },
+                           { id: 'custom' as const, label: 'مدة مخصصة (تاريخ)', count: null },
+                         ].map(pTab => {
+                           const active = scheduledPeriodFilter === pTab.id;
+                           return (
+                             <button
+                               key={pTab.id}
+                               type="button"
+                               onClick={() => setScheduledPeriodFilter(pTab.id)}
+                               className={cn(
+                                 "px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 border",
+                                 active
+                                   ? "bg-blue-brand text-white border-blue-brand shadow-sm"
+                                   : "bg-gray-50 text-gray-600 border-gray-100 hover:bg-gray-100"
+                               )}
+                             >
+                               <span>{pTab.label}</span>
+                               {pTab.count !== null && (
+                                 <span className={cn(
+                                   "px-1.5 py-0.5 rounded-md text-[0.62rem]",
+                                   active ? "bg-white/20 text-white" : "bg-white text-gray-500"
+                                 )}>
+                                   {pTab.count}
+                                 </span>
+                               )}
+                             </button>
+                           );
+                         })}
+                       </div>
+
+                       {scheduledPeriodFilter === 'custom' && (
+                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 max-w-xl">
+                           <div className="space-y-1">
+                             <label className="text-[0.65rem] font-black text-gray-400 pr-1">من تاريخ</label>
+                             <input
+                               type="date"
+                               value={scheduledCustomStartDate}
+                               onChange={e => setScheduledCustomStartDate(e.target.value)}
+                               className="w-full rounded-xl bg-gray-50 border border-gray-200 px-4 py-2.5 text-xs font-bold text-blue-dark outline-none focus:ring-2 focus:ring-blue-100"
+                             />
+                           </div>
+                           <div className="space-y-1">
+                             <label className="text-[0.65rem] font-black text-gray-400 pr-1">إلى تاريخ</label>
+                             <input
+                               type="date"
+                               value={scheduledCustomEndDate}
+                               onChange={e => setScheduledCustomEndDate(e.target.value)}
+                               className="w-full rounded-xl bg-gray-50 border border-gray-200 px-4 py-2.5 text-xs font-bold text-blue-dark outline-none focus:ring-2 focus:ring-blue-100"
+                             />
+                           </div>
+                         </div>
+                       )}
+                     </div>
+                   </div>
+
+                   {/* Grouped Sessions View: Level -> Period/Duration */}
+                   {filteredScheduledSessions.length === 0 ? (
+                     <div className="py-20 text-center bg-white rounded-[32px] border-2 border-dashed border-gray-100 text-gray-400 font-bold italic space-y-3">
+                       <p>
+                         {data.teacherSessions.length === 0
+                           ? 'لا توجد حصص مجدولة لعرضها'
+                           : 'لا توجد حصص مجدولة مطابقة للمستوى والمدة المحددة'}
+                       </p>
+                       {data.teacherSessions.length > 0 && (
+                         <button
+                           type="button"
+                           onClick={() => {
+                             setScheduledLevelFilter('all');
+                             setScheduledPeriodFilter('all');
+                             setScheduledCustomStartDate('');
+                             setScheduledCustomEndDate('');
+                           }}
+                           className="px-5 py-2.5 rounded-xl bg-blue-50 text-blue-dark text-xs font-black not-italic hover:bg-blue-100 transition-all"
+                         >
+                           عرض جميع الحصص المجدولة
+                         </button>
+                       )}
+                     </div>
+                   ) : (
+                     <div className="space-y-8">
+                       {groupedLevels.map(lvl => {
+                         const levelSessions = filteredScheduledSessions.filter(
+                           s => resolveSessionLevel(s) === lvl
+                         );
+                         const bucketMap = new Map<
+                           string,
+                           { key: string; label: string; sortOrder: number; isPast?: boolean; items: any[] }
+                         >();
+
+                         levelSessions.forEach(s => {
+                           const d = getSessionDateObj(s.dateTime);
+                           const bucket = getSessionDurationBucket(d);
+                           const existing = bucketMap.get(bucket.key);
+                           if (existing) {
+                             existing.items.push(s);
+                           } else {
+                             bucketMap.set(bucket.key, { ...bucket, items: [s] });
+                           }
+                         });
+
+                         const sortedBuckets = Array.from(bucketMap.values()).sort(
+                           (a, b) => a.sortOrder - b.sortOrder
+                         );
+
+                         return (
+                           <div key={lvl} className="bg-white/80 rounded-[36px] border border-gray-100 p-6 shadow-sm space-y-5">
+                             <div className="flex items-center justify-between flex-wrap gap-3 border-b border-gray-100 pb-4">
+                               <div className="flex items-center gap-3">
+                                 <span className="px-4 py-1.5 rounded-xl bg-blue-dark text-white text-xs font-black shadow-sm">
+                                   {SCHEDULED_LEVELS_MAP[lvl] || `السنة ${lvl}`}
+                                 </span>
+                                 <span className="text-xs font-bold text-gray-400">
+                                   ({levelSessions.length} حصة)
+                                 </span>
+                               </div>
+                             </div>
+
+                             <div className="space-y-5">
+                               {sortedBuckets.map(bucket => {
+                                 const sortedBucketItems = [...bucket.items].sort((a, b) => {
+                                   const tA = getSessionDateObj(a.dateTime)?.getTime() || 0;
+                                   const tB = getSessionDateObj(b.dateTime)?.getTime() || 0;
+                                   return bucket.isPast ? tB - tA : tA - tB;
+                                 });
+
                                  return (
-                                   <a 
-                                     href={s.meetLink} 
-                                     target="_blank" 
-                                     rel="noopener noreferrer"
-                                     onClick={async () => {
-                                       try {
-                                         await addDoc(collection(db, 'attendance'), {
-                                           userId: user.uid,
-                                           userName: userData.displayName || 'Admin',
-                                           userType: 'admin',
-                                           groupId: s.groupId,
-                                           groupName: s.groupName,
-                                           meetLink: s.meetLink,
-                                           timestamp: serverTimestamp()
-                                         });
-                                       } catch (e) { console.error(e); }
-                                     }}
-                                     className="w-full flex items-center justify-center gap-2 py-3 rounded-xl bg-blue-dark text-white text-[0.7rem] font-black shadow-lg shadow-blue-500/20 hover:scale-[1.02] transition-all"
-                                   >
-                                     <Video size={16} />
-                                     <span>الالتحاق بالحصة المباشرة</span>
-                                   </a>
-                                 );
-                               } else {
-                                 return (
-                                   <div className="w-full py-3 rounded-xl bg-gray-50 border border-gray-100 text-gray-400 text-[0.65rem] font-black flex items-center justify-center gap-2">
-                                     <Lock size={14} />
-                                     <span>الرابط سيتفعل قبل 15 دقيقة</span>
+                                   <div key={`${lvl}-${bucket.key}`} className="bg-gray-50/70 rounded-[28px] border border-gray-100 p-4 sm:p-5 space-y-4">
+                                     <div className="flex items-center justify-between px-1">
+                                       <div className="flex items-center gap-2">
+                                         <span className={cn(
+                                           "px-3 py-1 rounded-lg text-xs font-black border flex items-center gap-1.5",
+                                           bucket.key === 'today'
+                                             ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                             : bucket.isPast
+                                             ? "bg-slate-100 text-slate-600 border-slate-200"
+                                             : "bg-white text-blue-dark border-gray-200"
+                                         )}>
+                                           <Clock size={12} />
+                                           <span>{bucket.label}</span>
+                                         </span>
+                                         <span className="text-[0.7rem] font-bold text-gray-400">
+                                           ({sortedBucketItems.length})
+                                         </span>
+                                       </div>
+                                     </div>
+
+                                     <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                                       {sortedBucketItems.map(renderScheduledSessionCard)}
+                                     </div>
                                    </div>
                                  );
-                               }
-                            })()}
-
-                            <button 
-                              onClick={() => handleCompleteSession(s.id)}
-                              disabled={loading}
-                              className="w-full py-2.5 rounded-xl bg-emerald-600 text-white text-[0.65rem] font-black shadow-lg shadow-emerald-900/10 hover:bg-emerald-700 transition-all"
-                            >
-                              {s.isFree ? 'تأكيد إتمام الحصة المجانية (بدون معلوم)' : 'تأكيد الإتمام (دفع 30 د.ت للمربي)'}
-                            </button>
-                          </div>
-                        )}
-                        {s.status === 'completed' && (
-                          <div className="flex items-center justify-center gap-2 text-[0.65rem] font-black text-emerald-600 bg-emerald-50 py-2.5 rounded-xl">
-                            <CheckCircle size={14} /> تمت وحصل المربي على مستحقاته
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ))
-                ) : (
-                  <div className="sm:col-span-2 lg:col-span-3 xl:col-span-4 py-20 text-center bg-white rounded-[32px] border-2 border-dashed border-gray-50 text-gray-300 font-bold italic">
-                     لا توجد حصص مجدولة لعرضها
-                  </div>
-                )}
-             </div>
+                               })}
+                             </div>
+                           </div>
+                         );
+                       })}
+                     </div>
+                   )}
+                 </div>
+               );
+             })()}
           </div>
         )}
       </div>
@@ -4369,8 +6150,8 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                 </select>
               </div>
               <div className="space-y-2">
-                <label className="text-xs font-black text-gray-400 uppercase pr-2">{c.type === 'summer_review' ? 'رقم المحور' : c.type === 'introductory_session' ? 'رقم الحصة' : (c.type === 'lesson' ? 'رقم الدرس' : 'رقم')}</label>
-                <input type="number" value={c.order} onChange={e => setC({...c, order: parseInt(e.target.value)})} className="w-full rounded-2xl bg-gray-50 border-none px-6 py-4 text-sm font-bold outline-none ring-1 ring-gray-100" />
+                <label className="text-xs font-black text-gray-400 uppercase pr-2">{c.type === 'summer_review' ? 'رقم المحور' : c.type === 'introductory_session' ? 'رقم الحصة' : (c.type === 'lesson' ? 'رقم الدرس' : 'العدد (الرقم)')}</label>
+                <input type="number" min={1} value={c.order} onChange={e => setC({...c, order: parseInt(e.target.value) || 1})} className="w-full rounded-2xl bg-gray-50 border-none px-6 py-4 text-sm font-bold outline-none ring-1 ring-gray-100" />
               </div>
               <div className="space-y-2">
                  <label className="text-xs font-black text-gray-400 uppercase pr-2">حالة المحتوى</label>
@@ -4413,8 +6194,9 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {(c.type === 'assignment' || c.type === 'synthesis') && (
                 <div className="space-y-2">
-                  <label className="text-xs font-black text-gray-400 uppercase pr-2">الثلاثي *</label>
-                  <select value={c.trimester} onChange={e => setC({...c, trimester: e.target.value})} className="w-full rounded-2xl bg-gray-50 border-none px-6 py-4 text-sm font-bold outline-none ring-1 ring-gray-100">
+                  <label className="text-xs font-black text-gray-400 uppercase pr-2">الثلاثي الدراسي *</label>
+                  <select value={c.trimester || ''} onChange={e => setC({...c, trimester: e.target.value})} className="w-full rounded-2xl bg-gray-50 border-none px-6 py-4 text-sm font-bold outline-none ring-1 ring-gray-100">
+                    {!c.trimester && <option value="">اختر الثلاثي الدراسي</option>}
                     <option value="1">الثلاثي الأول</option>
                     <option value="2">الثلاثي الثاني</option>
                     <option value="3">الثلاثي الثالث</option>
@@ -4502,6 +6284,52 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
               </div>
             </div>
 
+            {/* Thumbnail Upload / Mirror Section */}
+            <div className="rounded-3xl border border-gray-100 bg-gray-50/60 p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <label className="text-xs font-black text-blue-dark uppercase">الصورة المصغّرة للدرس (Thumbnail)</label>
+                  <p className="text-[0.7rem] font-bold text-gray-400 mt-0.5">
+                    تظهر بشكل آمن للمشتركين وغير المشتركين دون كشف رابط يوتيوب.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={uploading.thumb}
+                    onClick={() => handleMirrorSingleThumbnail(c?.id, c?.videoUrls, c?.videoUrl, isEdit)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 hover:bg-gold-brand hover:text-blue-dark text-xs font-black transition-colors disabled:opacity-60"
+                  >
+                    {uploading.thumb ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                    <span>جلب من يوتيوب</span>
+                  </button>
+                  <label className={cn("inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-dark text-white text-xs font-black cursor-pointer transition-colors hover:bg-blue-brand", uploading.thumb && "opacity-60 cursor-not-allowed")}>
+                    {uploading.thumb ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
+                    <span>رفع صورة</span>
+                    <input type="file" accept="image/*" disabled={uploading.thumb} className="hidden" onChange={(e) => handleThumbnailUpload(e, c?.id)} />
+                  </label>
+                </div>
+              </div>
+              {sanitizeSafeThumbnailUrl(c?.thumbnailUrl) && (
+                <div className="flex items-center gap-3 pt-1">
+                  <img
+                    src={sanitizeSafeThumbnailUrl(c.thumbnailUrl)}
+                    alt="معاينة الصورة المصغرة"
+                    referrerPolicy="no-referrer"
+                    className="h-14 w-24 rounded-xl object-cover border border-gray-200"
+                  />
+                  <span className="text-xs font-bold text-emerald-700">تم تجهيز صورة مصغّرة آمنة</span>
+                  <button
+                    type="button"
+                    onClick={() => setC({ ...c, thumbnailUrl: '' })}
+                    className="mr-auto text-xs font-black text-red-500 hover:underline"
+                  >
+                    إزالة
+                  </button>
+                </div>
+              )}
+            </div>
+
             <button disabled={loading} type="submit" className="w-full py-5 rounded-2xl bg-blue-dark text-white font-black text-base shadow-2xl flex items-center justify-center gap-3">
               {loading ? <Loader2 className="animate-spin" /> : <Save size={20} />} {isEdit ? 'تحديث ونشر' : 'إضافة ونشر'}
             </button>
@@ -4549,11 +6377,12 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       };
 
       await addDoc(collection(db, 'contentAccessRules'), newRule);
+      await syncEntitlementsFromFirestore();
       toast.success('تمت إضافة قاعدة الوصول بنجاح');
       setShowAddRuleForm(false);
     } catch (err) {
-      console.error(err);
-      toast.error('فشل في حفظ قاعدة الوصول');
+      const classified = reportFirestoreListenerError(err, OperationType.CREATE, 'contentAccessRules');
+      toast.error(classified.userMessage || 'فشل في حفظ قاعدة الوصول');
     } finally {
       setIsSubmittingRule(false);
     }
@@ -4564,10 +6393,11 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
       await updateDoc(doc(db, 'contentAccessRules', ruleId), {
         isActive: !currentStatus
       });
+      await syncEntitlementsFromFirestore();
       toast.success('تم تعديل حالة القاعدة بنجاح');
     } catch (err) {
-      console.error(err);
-      toast.error('فشل في تعديل حالة القاعدة');
+      const classified = reportFirestoreListenerError(err, OperationType.UPDATE, `contentAccessRules/${ruleId}`);
+      toast.error(classified.userMessage || 'فشل في تعديل حالة القاعدة');
     }
   };
 
@@ -4609,11 +6439,12 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         isActive: extendMakeActive ? true : ruleToExtend.isActive,
         updatedAt: new Date().toISOString()
       });
+      await syncEntitlementsFromFirestore();
       toast.success(`تم تمديد صلاحية قاعدة الوصول بنجاح حتى ${formatDate(extendNewEndDate)}`);
       setRuleToExtend(null);
     } catch (err) {
-      console.error(err);
-      toast.error('فشل في تمديد صلاحية القاعدة');
+      const classified = reportFirestoreListenerError(err, OperationType.UPDATE, 'contentAccessRules');
+      toast.error(classified.userMessage || 'فشل في تمديد صلاحية القاعدة');
     } finally {
       setIsExtendingRule(false);
     }
@@ -4782,11 +6613,12 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         }
       }
 
+      await syncEntitlementsFromFirestore();
       toast.success(`تم تحويل ومنح ${offerName} مجاناً بنجاح!`);
       setShowAddFreeOfferModal(false);
     } catch (err) {
-      console.error(err);
-      toast.error('فشل في حفظ العرض المجاني');
+      const classified = reportFirestoreListenerError(err, OperationType.CREATE, 'freeOfferRules');
+      toast.error(classified.userMessage || 'فشل في حفظ العرض المجاني');
     } finally {
       setIsSubmittingFreeOffer(false);
     }
@@ -4827,16 +6659,17 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
               subscriptionStatus: extendFreeOfferMakeActive ? 'active' : undefined
             });
           } catch (e) {
-            console.error(e);
+            reportFirestoreListenerError(e, OperationType.UPDATE, `users/${sId}`);
           }
         }
       }
 
+      await syncEntitlementsFromFirestore();
       toast.success(`تم تمديد صلاحية العرض المجاني بنجاح حتى ${formatDate(extendFreeOfferEndDate)}`);
       setFreeOfferToExtend(null);
     } catch (err) {
-      console.error(err);
-      toast.error('فشل في تمديد صلاحية العرض المجاني');
+      const classified = reportFirestoreListenerError(err, OperationType.UPDATE, 'freeOfferRules');
+      toast.error(classified.userMessage || 'فشل في تمديد صلاحية العرض المجاني');
     } finally {
       setIsExtendingFreeOffer(false);
     }
@@ -4848,10 +6681,11 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
         isActive: !currentStatus,
         updatedAt: new Date().toISOString()
       });
+      await syncEntitlementsFromFirestore();
       toast.success('تم تعديل حالة العرض المجاني بنجاح');
     } catch (err) {
-      console.error(err);
-      toast.error('فشل في تعديل حالة العرض');
+      const classified = reportFirestoreListenerError(err, OperationType.UPDATE, `freeOfferRules/${ruleId}`);
+      toast.error(classified.userMessage || 'فشل في تعديل حالة العرض');
     }
   };
 
@@ -6458,11 +8292,15 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
             <Trash2 size={40} />
           </div>
           <div>
-            <h3 className="text-2xl font-black text-blue-dark">تأكيد الحذف النهائي</h3>
+            <h3 className="text-2xl font-black text-blue-dark">
+              {pendingDelete?.type === 'removeFromGroup' ? 'تأكيد الإزالة من المجموعة' : 'تأكيد الحذف النهائي'}
+            </h3>
             <p className="text-gray-400 font-bold mt-2 leading-relaxed">
               {pendingDelete?.type === 'nuke' 
                 ? 'أنت على وشك حذف كافة بيانات التطبيق! هذا الإجراء لا يمكن التراجع عنه.' 
-                : `هل أنت متأكد من حذف "${pendingDelete?.label}"؟`}
+                : pendingDelete?.type === 'removeFromGroup'
+                  ? `هل أنت متأكد من إزالة التلميذ "${pendingDelete?.label}" من المجموعة؟`
+                  : `هل أنت متأكد من حذف "${pendingDelete?.label}"؟`}
             </p>
           </div>
           <div className="flex gap-3 pt-4">
@@ -6476,6 +8314,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
               onClick={async () => {
                 if (!pendingDelete) return;
                 if (pendingDelete.type === 'user') await handleDeleteUser(pendingDelete.id);
+                else if (pendingDelete.type === 'removeFromGroup') await handleRemoveStudentFromGroup(pendingDelete.id, pendingDelete.label);
                 else if (pendingDelete.type === 'rejectReceipt') await handleRejectReceipt(pendingDelete.id);
                 else if (pendingDelete.type === 'maintenanceAction') await handleMaintenanceAction(pendingDelete.id as any);
                 else if (pendingDelete.type === 'collection' && pendingDelete.id && pendingDelete.label) await handleResetCollection(pendingDelete.id, pendingDelete.label);
@@ -6492,6 +8331,12 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                     setLoading(true);
                     try {
                       await deleteDoc(doc(db, pendingDelete.coll, pendingDelete.id));
+                      if (
+                        pendingDelete.coll === 'contentAccessRules' ||
+                        pendingDelete.coll === 'freeOfferRules'
+                      ) {
+                        await syncEntitlementsFromFirestore();
+                      }
                       toast.success('تم حذف السجل بنجاح');
                       addLog(`تم حذف ${pendingDelete.label} من ${pendingDelete.coll}`);
                       setPendingDelete(null);
@@ -6506,7 +8351,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
               disabled={loading}
               className="flex-1 py-4 rounded-2xl bg-red-500 text-white font-black shadow-xl shadow-red-500/20 flex items-center justify-center gap-2"
             >
-              {loading ? <Loader2 className="animate-spin" /> : 'نعم، احذف'}
+              {loading ? <Loader2 className="animate-spin" /> : pendingDelete?.type === 'removeFromGroup' ? 'نعم، أزل من المجموعة' : 'نعم، احذف'}
             </button>
           </div>
         </div>
@@ -6604,6 +8449,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                      })
                    );
                    await Promise.all(batchUpdate);
+                   await syncEntitlementsFromFirestore();
                    toast.success("تمت إضافة التلاميذ بنجاح");
                    setShowAssignStudentsModal(null);
                    setSelectedUsers([]);
@@ -6951,6 +8797,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                                 createdAt: serverTimestamp()
                               });
                               await syncSubscriptionOnLink(linkingParent.id, student.id);
+                              await syncEntitlementsFromFirestore();
                               toast.success(`تم ربط التلميذ ${student.displayName} بنجاح`);
                             } catch (err) {
                               toast.error('حدث خطأ أثناء محاولة الربط');
@@ -7082,6 +8929,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                                 createdAt: serverTimestamp()
                               });
                               await syncSubscriptionOnLink(parent.id, linkingStudent.id);
+                              await syncEntitlementsFromFirestore();
                               toast.success(`تم ربط التلميذ بالولي ${parent.displayName} بنجاح`);
                             } catch (err) {
                               toast.error('حدث خطأ أثناء محاولة الربط');

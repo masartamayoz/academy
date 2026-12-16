@@ -1,9 +1,12 @@
-import React, { useState, useEffect } from 'react';
-import { db, handleFirestoreError, OperationType, firebaseConfig } from '@/src/lib/firebase';
-import { syncSubscriptionOnLink } from '@/src/lib/subscriptionService';
-import { collection, query, where, getDocs, doc, getDoc, addDoc, setDoc, deleteDoc, serverTimestamp, onSnapshot, limit } from 'firebase/firestore';
-import { User, getAuth, createUserWithEmailAndPassword, signOut, setPersistence, inMemoryPersistence } from 'firebase/auth';
+import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp, deleteApp } from 'firebase/app';
+import { auth, db, firebaseConfig, functions, OperationType, reportFirestoreListenerError } from '@/src/lib/firebase';
+import { uploadReceiptImage } from '@/src/lib/cloudinaryService';
+import { buildClientPhoneVariants, normalizePhoneClient } from '@/src/lib/phoneUtils';
+import { isCloudFunctionUnavailableError } from '@/src/lib/phoneAuth';
+import { collection, query, where, getDocs, doc, getDoc, addDoc, setDoc, deleteDoc, serverTimestamp, onSnapshot, limit, initializeFirestore } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
+import { User, getAuth, createUserWithEmailAndPassword, updateProfile, deleteUser, signOut } from 'firebase/auth';
 import { 
   Users, 
   History, 
@@ -41,14 +44,19 @@ import {
   Sun,
   File,
   GraduationCap,
-  Sparkles
+  Sparkles,
+  ChevronDown,
+  Check
 } from 'lucide-react';
 import { cn, formatContentTitle } from '@/src/lib/utils';
 import { Link, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'motion/react';
 import { toast } from 'sonner';
 import CountdownTimer from '../common/CountdownTimer';
+import LessonMiniature from '../common/LessonMiniature';
+import LockedLessonModal from '../common/LockedLessonModal';
 import { useContentAccess } from '@/src/lib/accessControl';
+import { mergeCatalogWithFreeVideos, normalizeLevelCode } from '@/src/lib/videoCatalog';
 
 import { SUBSCRIPTION_PLANS, PAYMENT_METHODS, TUNISIAN_GOVERNORATES } from '@/src/constants';
 
@@ -107,6 +115,10 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
   const [lessonsContent, setLessonsContent] = useState<any[]>([]);
   const [lessonsLoading, setLessonsLoading] = useState<boolean>(false);
   const [lessonsSearchTerm, setLessonsSearchTerm] = useState<string>('');
+  const [selectedSubjectForLessons, setSelectedSubjectForLessons] = useState<string>('all');
+  const [isChildDropdownOpen, setIsChildDropdownOpen] = useState<boolean>(false);
+  const [lockedPromptItem, setLockedPromptItem] = useState<any | null>(null);
+  const childSelectorRef = useRef<HTMLDivElement>(null);
   const [lessonsViewerItem, setLessonsViewerItem] = useState<any | null>(null);
   const [lessonsActiveRes, setLessonsActiveRes] = useState<{type: 'video' | 'pdf', url: string, name: string} | null>(null);
 
@@ -130,14 +142,38 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
     }
   }, [selectedChildIdForLessons, activeLessonsChild]);
 
-  // Memoize childUserObj for useContentAccess
+  // Reset subject filter when child, level, or category changes
+  useEffect(() => {
+    setSelectedSubjectForLessons('all');
+  }, [selectedChildIdForLessons, selectedLevelForLessons, lessonsType]);
+
+  // Close unified child selector on outside click or Escape
+  useEffect(() => {
+    if (!isChildDropdownOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (childSelectorRef.current && !childSelectorRef.current.contains(event.target as Node)) {
+        setIsChildDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsChildDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isChildDropdownOpen]);
+
+  // Memoize childUserObj for useContentAccess (preserving child's actual level so another level never appears subscribed)
   const childUserObj = React.useMemo(() => {
     const parentUid = user?.uid || userData?.uid || userData?.id;
     const parentEmail = user?.email || userData?.email;
 
     if (!activeLessonsChild) {
       return {
-        level: selectedLevelForLessons,
+        level: '',
         uid: parentUid || 'parent_preview',
         id: parentUid || 'parent_preview',
         email: parentEmail || '',
@@ -148,15 +184,15 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
     }
     return {
       ...activeLessonsChild.childData,
-      level: selectedLevelForLessons || activeLessonsChild.childData?.level,
+      level: activeLessonsChild.childData?.level || '',
       uid: activeLessonsChild.childId,
       id: activeLessonsChild.childId,
       parentId: parentUid,
       parentEmail: parentEmail
     };
-  }, [activeLessonsChild, selectedLevelForLessons, user, userData]);
+  }, [activeLessonsChild, user, userData]);
 
-  const { isLevelAccessible, hasAccess } = useContentAccess(childUserObj);
+  const { isLevelAccessible, hasAccess, hasEntitlementGrant, entitlementsVersion, rules, freeOffers } = useContentAccess(childUserObj);
 
   // Helper function to extract YouTube ID
   const extractYTId = (url: string) => {
@@ -164,7 +200,7 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
     return m ? m[1] : null;
   };
 
-  // Fetch lessons for selected level
+  // Fetch lessons for selected level (scoped to free content unless subscribed child matches targetLevel or granted free access)
   useEffect(() => {
     if (activeTab !== 'lessons') return;
 
@@ -172,23 +208,80 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
     const loadChildLessons = async () => {
       setLessonsLoading(true);
       try {
-        const targetLevel = selectedLevelForLessons || activeLessonsChild?.childData?.level || '7';
-        const q = query(
-          collection(db, 'videos'),
-          where('level', '==', String(targetLevel)),
-          where('type', '==', lessonsType)
+        const rawLevel = selectedLevelForLessons || activeLessonsChild?.childData?.level || '7';
+        const targetLevel = normalizeLevelCode(rawLevel) || '7';
+        const role = userData?.userType || 'parent';
+        const hasSubscribedChildForLevel = children.some(
+          (c) =>
+            c.childData?.subscriptionStatus === 'active' &&
+            normalizeLevelCode(c.childData?.level || '') === String(targetLevel)
         );
-        const snap = await getDocs(q);
-        if (isMounted) {
-          const docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-          docs.sort((a: any, b: any) => {
-            if (a.order !== undefined && b.order !== undefined && a.order !== b.order) {
-               return a.order - b.order;
+        const hasServerVideoAccess =
+          role === 'admin' ||
+          role === 'teacher' ||
+          hasSubscribedChildForLevel ||
+          hasEntitlementGrant(String(targetLevel));
+
+        let docs: any[] = [];
+        const fetchCatalogAndFreeFallback = async () => {
+          const [catalogSnap, freeSnap] = await Promise.all([
+            getDocs(
+              query(
+                collection(db, 'videoCatalog'),
+                where('level', '==', String(targetLevel))
+              )
+            ).catch((catErr) => {
+              console.warn('Parent videoCatalog query warning:', catErr);
+              return null;
+            }),
+            getDocs(
+              query(
+                collection(db, 'videos'),
+                where('level', '==', String(targetLevel)),
+                where('type', '==', lessonsType),
+                where('isFree', '==', true)
+              )
+            ),
+          ]);
+          const catalogDocs = catalogSnap
+            ? catalogSnap.docs.map((d) => ({ id: d.id, ...d.data() }))
+            : [];
+          const freeDocs = freeSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          return mergeCatalogWithFreeVideos(catalogDocs, freeDocs, lessonsType);
+        };
+
+        if (hasServerVideoAccess) {
+          try {
+            const snap = await getDocs(
+              query(
+                collection(db, 'videos'),
+                where('level', '==', String(targetLevel)),
+                where('type', '==', lessonsType)
+              )
+            );
+            docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            docs.sort((a: any, b: any) => {
+              if (a.order !== undefined && b.order !== undefined && a.order !== b.order) {
+                return a.order - b.order;
+              }
+              const timeA = a.createdAt?.toMillis?.() || a.createdAt || 0;
+              const timeB = b.createdAt?.toMillis?.() || b.createdAt || 0;
+              return timeB - timeA;
+            });
+          } catch (videoErr: any) {
+            const errCode = String(videoErr?.code || '').toLowerCase();
+            if (errCode.includes('permission-denied') || String(videoErr?.message || '').toLowerCase().includes('permission')) {
+              console.warn('Parent full videos query fallback to catalog:', videoErr);
+              docs = await fetchCatalogAndFreeFallback();
+            } else {
+              throw videoErr;
             }
-            const timeA = a.createdAt?.toMillis?.() || a.createdAt || 0;
-            const timeB = b.createdAt?.toMillis?.() || b.createdAt || 0;
-            return timeB - timeA;
-          });
+          }
+        } else {
+          docs = await fetchCatalogAndFreeFallback();
+        }
+
+        if (isMounted) {
           setLessonsContent(docs);
         }
       } catch (err) {
@@ -203,7 +296,7 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
     return () => {
       isMounted = false;
     };
-  }, [selectedLevelForLessons, lessonsType, activeTab]);
+  }, [selectedLevelForLessons, lessonsType, activeTab, children, userData?.userType, rules, freeOffers, entitlementsVersion]);
 
   // Handle active resource update for video/PDF player
   useEffect(() => {
@@ -222,47 +315,83 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
   }, [lessonsViewerItem]);
 
   useEffect(() => {
-    if (!user?.uid) return;
+    const targetUid = user?.uid;
+    if (!targetUid) return;
+
+    let disposed = false;
+    const isCallbackCurrent = () => !disposed && (auth.currentUser?.uid || '') === targetUid;
 
     // 1. Snapshot for parent's wallet
-    const unsubWallet = onSnapshot(doc(db, 'wallets', user.uid), (snap) => {
+    const unsubWallet = onSnapshot(doc(db, 'wallets', targetUid), (snap) => {
+      if (!isCallbackCurrent()) return;
       if (snap.exists()) setWalletData(snap.data());
     }, (err) => {
-      handleFirestoreError(err, OperationType.GET, `wallets/${user.uid}`);
+      if (!isCallbackCurrent()) return;
+      reportFirestoreListenerError(err, OperationType.GET, `wallets/${targetUid}`);
     });
 
     // 2. Snapshot for parentChildren links
-    const unsubChildren = onSnapshot(query(collection(db, 'parentChildren'), where('parentId', '==', user.uid)), async (snap) => {
+    const unsubChildren = onSnapshot(query(collection(db, 'parentChildren'), where('parentId', '==', targetUid)), async (snap) => {
+      if (!isCallbackCurrent()) return;
       setLoading(true);
       const list = [];
       const att: Record<string, any[]> = {};
       const schedules: Record<string, any> = {};
       const sessions: Record<string, any[]> = {};
 
-      for (const d of snap.docs) {
-        const link = d.data();
-        const deterministicId = `${user.uid}_${link.childId}`;
+      // Deduplicate by childId (preferring canonical ${parentId}_${childId} doc IDs) and self-heal legacy auto-ID links
+      const canonicalIdsPresent = new Set(snap.docs.map((docItem) => docItem.id));
+      const dedupedLinks = new Map<string, { linkDocId: string; link: Record<string, any> }>();
 
-        // Migrate old random IDs to deterministic ones for Firestore Rules efficiency
-        if (d.id !== deterministicId) {
-          console.info(`Migrating link ${d.id} to deterministic ID ${deterministicId}`);
+      for (const d of snap.docs) {
+        const link = d.data() as Record<string, any>;
+        const cId = String(link?.childId || '').trim();
+        if (!cId) continue;
+        const canonicalId = `${targetUid}_${cId}`;
+        const existingEntry = dedupedLinks.get(cId);
+        if (!existingEntry || d.id === canonicalId) {
+          dedupedLinks.set(cId, { linkDocId: d.id, link });
+        }
+      }
+
+      for (const [childId, entry] of dedupedLinks.entries()) {
+        if (!isCallbackCurrent()) return;
+        const { linkDocId, link } = entry;
+        const canonicalId = `${targetUid}_${childId}`;
+        let activeLinkId = linkDocId;
+
+        if (linkDocId !== canonicalId && link.parentId === targetUid) {
           try {
-            await setDoc(doc(db, 'parentChildren', deterministicId), {
-              ...link,
-              updatedAt: serverTimestamp()
-            });
-            await deleteDoc(doc(db, 'parentChildren', d.id));
-            continue; // The snapshot will trigger again
-          } catch (err) {
-            console.error('Migration failed:', err);
+            if (!canonicalIdsPresent.has(canonicalId)) {
+              const canonicalRef = doc(db, 'parentChildren', canonicalId);
+              const existingCanonical = await getDoc(canonicalRef).catch(() => null);
+              if (!isCallbackCurrent()) return;
+              if (!existingCanonical?.exists()) {
+                await setDoc(canonicalRef, {
+                  parentId: targetUid,
+                  childId,
+                  migratedFromLinkId: linkDocId,
+                  createdAt: link.createdAt || serverTimestamp(),
+                });
+              }
+            }
+            activeLinkId = canonicalId;
+            await deleteDoc(doc(db, 'parentChildren', linkDocId)).catch((delErr) =>
+              console.warn(`Could not remove legacy link ${linkDocId}:`, delErr)
+            );
+          } catch (migErr) {
+            console.warn(`Could not canonicalize link ${linkDocId} for child ${childId}:`, migErr);
           }
         }
 
+        if (!isCallbackCurrent()) return;
+
         try {
-          const cSnap = await getDoc(doc(db, 'users', link.childId));
+          const cSnap = await getDoc(doc(db, 'users', childId));
+          if (!isCallbackCurrent()) return;
           if (cSnap.exists()) {
             const childData = cSnap.data();
-            list.push({ linkId: d.id, ...link, childData });
+            list.push({ linkId: activeLinkId, ...link, childId, childData });
 
             const isChildSub = childData.subscriptionStatus === 'active';
 
@@ -271,13 +400,14 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
               try {
                 const attQ = query(
                   collection(db, 'attendance'), 
-                  where('userId', '==', link.childId),
+                  where('userId', '==', childId),
                   limit(50)
                 );
                 const attSnap = await getDocs(attQ);
-                att[link.childId] = attSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                if (!isCallbackCurrent()) return;
+                att[childId] = attSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
               } catch (err) {
-                console.warn(`Failed to fetch attendance for ${link.childId}:`, err);
+                console.warn(`Failed to fetch attendance for ${childId}:`, err);
               }
 
               // Fetch group/schedule
@@ -285,43 +415,53 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
                 try {
                   const gQuery = query(collection(db, 'groups'), where('name', '==', childData.group));
                   const gSnap = await getDocs(gQuery);
+                  if (!isCallbackCurrent()) return;
                   if (!gSnap.empty) {
                     const gInfo = { id: gSnap.docs[0].id, ...gSnap.docs[0].data() };
-                    schedules[link.childId] = gInfo;
+                    schedules[childId] = gInfo;
 
-                    const sQuery = query(
-                      collection(db, 'teacherSessions'),
-                      where('groupId', '==', gInfo.id),
-                      where('status', 'in', ['scheduled', 'completed'])
-                    );
-                    const sSnap = await getDocs(sQuery);
-                    sessions[link.childId] = sSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    if (childData.level) {
+                      const sQuery = query(
+                        collection(db, 'teacherSessions'),
+                        where('level', '==', String(childData.level)),
+                        where('groupName', '==', String(childData.group)),
+                        where('status', 'in', ['scheduled', 'completed'])
+                      );
+                      const sSnap = await getDocs(sQuery);
+                      if (!isCallbackCurrent()) return;
+                      sessions[childId] = sSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    }
                   }
                 } catch (err) {
-                  console.warn(`Failed to fetch schedule for ${link.childId}:`, err);
+                  console.warn(`Failed to fetch schedule for ${childId}:`, err);
                 }
               }
             }
           }
         } catch (err) {
-          console.error(`Error syncing data for child ${link.childId}:`, err);
+          console.warn(`Unable to sync profile for child ${childId}:`, err);
         }
       }
-      
+
+      if (!isCallbackCurrent()) return;
       setChildren(list);
       setAttendanceData(att);
       setChildSchedules(schedules);
       setChildSessions(sessions);
       setLoading(false);
     }, (err) => {
-      handleFirestoreError(err, OperationType.LIST, 'parentChildren');
+      if (!isCallbackCurrent()) return;
+      reportFirestoreListenerError(err, OperationType.LIST, 'parentChildren');
+      setLoading(false);
     });
 
     // 3. Snapshot for parent's uploaded receipts
-    const unsubReceipts = onSnapshot(query(collection(db, 'receipts'), where('parentId', '==', user.uid)), (snap) => {
+    const unsubReceipts = onSnapshot(query(collection(db, 'receipts'), where('parentId', '==', targetUid)), (snap) => {
+      if (!isCallbackCurrent()) return;
       setMyReceipts(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })).sort((a: any, b: any) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0)));
     }, (err) => {
-      handleFirestoreError(err, OperationType.LIST, 'receipts');
+      if (!isCallbackCurrent()) return;
+      reportFirestoreListenerError(err, OperationType.LIST, 'receipts');
     });
 
     const planId = searchParams.get('planId');
@@ -331,6 +471,7 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
     }
 
     return () => {
+      disposed = true;
       unsubWallet();
       unsubChildren();
       unsubReceipts();
@@ -340,30 +481,31 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
   // Removed old loadWallet and loadChildren logic as it's now handled in the useEffect above
 
   const handleFileUploadReceipt = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
 
+    if (!file.type.startsWith('image/')) {
+      toast.error('يرجى اختيار صورة صالحة لوصل الدفع');
+      inputEl.value = '';
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toast.error('حجم الصورة كبير جداً (الحد الأقصى 10 ميغابايت)');
+      inputEl.value = '';
+      return;
+    }
+
     setUploadingReceipt(true);
-    const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || 'dv5xhvkr3';
-    const uploadPreset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || 'masartamayoz-content';
-
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('upload_preset', uploadPreset);
-
     try {
-      const response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, {
-        method: 'POST',
-        body: formData
-      });
-      const data = await response.json();
-      if (data.secure_url) {
-        setReceiptFile(data.secure_url);
-        toast.success('تم رفع الصورة بنجاح');
-      }
-    } catch (err) {
-      toast.error('فشل رفع الملف');
+      const secureUrl = await uploadReceiptImage(file);
+      setReceiptFile(secureUrl);
+      toast.success('تم رفع الصورة بنجاح');
+    } catch (err: any) {
+      console.warn('Receipt upload warning:', err);
+      toast.error(err?.message || 'فشل رفع الملف');
     } finally {
+      inputEl.value = '';
       setUploadingReceipt(false);
     }
   };
@@ -399,7 +541,8 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
       setSelectedPlanForSub(null);
       setSelectedMethod('');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'receipts');
+      const classified = reportFirestoreListenerError(err, OperationType.CREATE, 'receipts');
+      toast.error(classified.userMessage || 'حدث خطأ أثناء إرسال الوصل');
     } finally {
       setUploadingReceipt(false);
     }
@@ -409,74 +552,31 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
   const handleLinkChild = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!childIdInput.trim()) return;
-    
+
     setLinking(true);
     setLinkError('');
     try {
-      // 1. Check if student exists by ID
-      let studentSnap = null;
-      try {
-        studentSnap = await getDoc(doc(db, 'users', childIdInput.trim()));
-      } catch (err: any) {
-        if (err.code === 'permission-denied') {
-           console.warn('Direct UID lookup failed (permission denied), falling back to search');
-        } else {
-           throw err;
-        }
-      }
-      
-      // 1b. If not found or permission denied, try finding by email
-      if (!studentSnap || !studentSnap.exists()) {
-        const qEmail = query(collection(db, 'users'), where('email', '==', childIdInput.trim()), where('userType', '==', 'student'));
-        const emailSnap = await getDocs(qEmail);
-        if (!emailSnap.empty) {
-          studentSnap = emailSnap.docs[0];
-        }
-      }
-
-      if (!studentSnap || !studentSnap.exists()) {
-        setLinkError('رقم التلميذ أو البريد غير صحيح أو ليس لحساب تلميذ');
-        return;
-      }
-      
-      const studentData = studentSnap.data();
-      const studentId = studentSnap.id;
-
-      if (studentData.userType !== 'student') {
-        setLinkError('هذا الحساب ليس لحساب تلميذ');
-        return;
-      }
-
-      // 2. Check if already linked
-      const q = query(
-        collection(db, 'parentChildren'), 
-        where('parentId', '==', user.uid),
-        where('childId', '==', studentId)
+      const linkChild = httpsCallable<{ identifier: string }, { success: boolean; childId: string }>(
+        functions,
+        'linkChildAccount'
       );
-      const linkSnap = await getDocs(q);
-      if (!linkSnap.empty) {
-        setLinkError('هذا التلميذ مرتبط بك بالفعل');
-        return;
-      }
-
-      // 3. Create link with deterministic ID for efficiency in rules
-      const linkId = `${user.uid}_${studentId}`;
-      await setDoc(doc(db, 'parentChildren', linkId), {
-        parentId: user.uid,
-        childId: studentId,
-        createdAt: serverTimestamp() // Match blueprint
-      });
-
-      await syncSubscriptionOnLink(user.uid, studentId);
+      await linkChild({ identifier: childIdInput.trim() });
 
       toast.success('تم ربط الحساب بنجاح');
       setChildIdInput('');
       setShowLinkModal(false);
-      // loadChildren(); - no longer needed with onSnapshot
     } catch (err: any) {
       console.error('Linking Error:', err);
-      if (err.code === 'permission-denied') {
+      const code = err?.code || '';
+      if (code === 'functions/permission-denied') {
         setLinkError('فشل الربط بسبب نقص الصلاحيات. يرجى التأكد من أن حسابك مصنف كـ "ولي أمر".');
+      } else if (
+        code === 'functions/not-found' ||
+        code === 'functions/already-exists' ||
+        code === 'functions/failed-precondition' ||
+        code === 'functions/invalid-argument'
+      ) {
+        setLinkError(err.message || 'تعذر ربط حساب التلميذ');
       } else {
         setLinkError('حدث خطأ أثناء محاولة الربط - ' + (err.message || 'خطأ مجهول'));
       }
@@ -491,14 +591,14 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
       await deleteDoc(doc(db, 'parentChildren', linkId));
       // loadChildren(); - no longer needed with onSnapshot
     } catch (err) {
-      console.error(err);
+      const classified = reportFirestoreListenerError(err, OperationType.DELETE, `parentChildren/${linkId}`);
+      toast.error(classified.userMessage || 'تعذّر إلغاء ربط الحساب حالياً');
     }
   };
 
   const handleCreateChild = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
-    let secondaryApp = null;
     try {
       if (!newChild.firstName.trim() || !newChild.lastName.trim() || !newChild.email.trim() || !newChild.password.trim() || !newChild.birthDate || !newChild.wilaya) {
         toast.error('يرجى ملء جميع الحقول الإجبارية');
@@ -506,60 +606,156 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
         return;
       }
 
-      const secondaryAppName = `secondary-app-${Date.now()}`;
-      secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
-      const secondaryAuth = getAuth(secondaryApp);
-
-      await setPersistence(secondaryAuth, inMemoryPersistence);
-
-      const userCredential = await createUserWithEmailAndPassword(
-        secondaryAuth,
-        newChild.email.trim(),
-        newChild.password
-      );
-      const uid = userCredential.user.uid;
-
-      let userPhone = newChild.phone ? newChild.phone.trim() : '';
-      if (userPhone) {
-        let cleaned = userPhone.replace(/[^\d+]/g, '');
-        if (cleaned.startsWith('00')) {
-          cleaned = '+' + cleaned.slice(2);
-        }
-        if (/^\d{8}$/.test(cleaned)) {
-          cleaned = '+216' + cleaned;
-        }
-        if (/^216\d{8}$/.test(cleaned)) {
-          cleaned = '+' + cleaned;
-        }
-        userPhone = cleaned;
+      if (newChild.password.length < 6) {
+        toast.error('كلمة المرور ضعيفة جداً (يجب أن لا تقل عن 6 أحرف)');
+        setLoading(false);
+        return;
       }
 
-      const displayName = `${newChild.firstName.trim()} ${newChild.lastName.trim()}`;
-      await setDoc(doc(db, 'users', uid), {
-        ...newChild,
-        phone: userPhone,
-        displayName: displayName,
-        subscriptionStatus: 'inactive',
-        createdAt: serverTimestamp(),
-        uid: uid
-      });
+      const rawPhone = newChild.phone ? newChild.phone.trim() : '';
+      const userPhone = rawPhone ? normalizePhoneClient(rawPhone, '+216') : '';
+      if (rawPhone && !userPhone) {
+        toast.error('صيغة رقم الهاتف غير صحيحة');
+        setLoading(false);
+        return;
+      }
 
-      const linkId = `${user.uid}_${uid}`;
-      await setDoc(doc(db, 'parentChildren', linkId), {
-        parentId: user.uid,
-        childId: uid,
-        createdAt: serverTimestamp()
-      });
+      const cleanFirst = newChild.firstName.trim();
+      const cleanLast = newChild.lastName.trim();
+      const cleanEmail = newChild.email.trim();
+      const cleanWilaya = newChild.wilaya.trim();
+      const displayName = `${cleanFirst} ${cleanLast}`;
 
-      await syncSubscriptionOnLink(user.uid, uid);
+      try {
+        const createChildFn = httpsCallable<
+          Record<string, unknown>,
+          { success: boolean; uid: string; displayName: string }
+        >(functions, 'createChildAccount');
 
-      await signOut(secondaryAuth);
-      
+        await createChildFn({
+          firstName: cleanFirst,
+          lastName: cleanLast,
+          email: cleanEmail,
+          password: newChild.password,
+          phone: userPhone,
+          countryDialCode: '+216',
+          level: newChild.level,
+          birthDate: newChild.birthDate,
+          wilaya: cleanWilaya,
+          subject: newChild.subject,
+          address: newChild.address,
+          group: newChild.group,
+        });
+      } catch (fnErr: any) {
+        if (!isCloudFunctionUnavailableError(fnErr)) {
+          throw fnErr;
+        }
+
+        console.warn('createChildAccount unavailable, using isolated secondary-app fallback:', fnErr);
+
+        if (userPhone) {
+          try {
+            const phoneVariants = buildClientPhoneVariants(rawPhone, '+216');
+            if (phoneVariants.length > 0) {
+              const existingPhoneSnap = await getDocs(
+                query(collection(db, 'users'), where('phone', 'in', phoneVariants), limit(1))
+              );
+              if (!existingPhoneSnap.empty) {
+                const dupErr = new Error('رقم الهاتف مستخدم بالفعل لحساب آخر') as Error & { code?: string };
+                dupErr.code = 'functions/already-exists';
+                throw dupErr;
+              }
+            }
+          } catch (phoneCheckErr: any) {
+            if (phoneCheckErr?.code === 'functions/already-exists') {
+              throw phoneCheckErr;
+            }
+            // Non-fatal if users list query is restricted by strict rules
+          }
+        }
+
+        const secondaryAppName = `masar_child_creator_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
+        const secondaryAuth = getAuth(secondaryApp);
+        const firestoreDbId = firebaseConfig.firestoreDatabaseId || '(default)';
+        const secondaryDb = initializeFirestore(
+          secondaryApp,
+          { experimentalAutoDetectLongPolling: true },
+          firestoreDbId
+        );
+
+        try {
+          const childCred = await createUserWithEmailAndPassword(secondaryAuth, cleanEmail, newChild.password);
+          const childUid = childCred.user.uid;
+          let userDocCreated = false;
+
+          try {
+            await updateProfile(childCred.user, { displayName });
+          } catch {
+            // Non-fatal profile displayName update
+          }
+
+          const parentNameParts = String(userData?.displayName || user.displayName || '')
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean);
+          const parentFirst =
+            (typeof userData?.firstName === 'string' && userData.firstName.trim()) ||
+            parentNameParts[0] ||
+            '';
+          const parentLast =
+            (typeof userData?.lastName === 'string' && userData.lastName.trim()) ||
+            parentNameParts.slice(1).join(' ') ||
+            '';
+          const parentFull =
+            (typeof userData?.displayName === 'string' && userData.displayName.trim()) ||
+            user.displayName ||
+            `${parentFirst} ${parentLast}`.trim();
+
+          try {
+            await setDoc(doc(secondaryDb, 'users', childUid), {
+              uid: childUid,
+              firstName: cleanFirst,
+              lastName: cleanLast,
+              displayName,
+              email: cleanEmail,
+              phone: userPhone,
+              parentFirstName: parentFirst,
+              parentLastName: parentLast,
+              parentName: parentFull,
+              userType: 'student',
+              level: String(newChild.level || '7'),
+              birthDate: String(newChild.birthDate || ''),
+              wilaya: cleanWilaya,
+              registrationCompleted: true,
+              subscriptionStatus: 'inactive',
+              createdAt: serverTimestamp(),
+            });
+            userDocCreated = true;
+
+            await setDoc(doc(db, 'parentChildren', `${user.uid}_${childUid}`), {
+              parentId: user.uid,
+              childId: childUid,
+              createdAt: serverTimestamp(),
+            });
+          } catch (writeErr) {
+            if (userDocCreated) {
+              await deleteDoc(doc(secondaryDb, 'users', childUid)).catch(() => {});
+            }
+            await deleteUser(childCred.user).catch(() => {});
+            throw writeErr;
+          }
+        } finally {
+          await signOut(secondaryAuth).catch(() => {});
+          await deleteApp(secondaryApp).catch(() => {});
+        }
+      }
+
       toast.success(`تم إنشاء حساب الابن وربطه بنجاح: ${displayName}`);
-      
+
       setCreatedChildCredentials({
         displayName: displayName,
-        email: newChild.email.trim(),
+        email: cleanEmail,
         phone: userPhone,
         password: newChild.password
       });
@@ -580,22 +776,50 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
       });
       setShowCreateChildModal(false);
     } catch (err: any) {
-      console.error('Error creating child user:', err);
-      let errorMsg = 'حدث خطأ أثناء إضافة حساب الابن';
-      
-      if (err.code === 'auth/email-already-in-use') {
-        errorMsg = 'هذا البريد الإلكتروني مستخدم بالفعل';
-      } else if (err.code === 'auth/weak-password') {
-        errorMsg = 'كلمة المرور ضعيفة جداً (يجب أن لا تقل عن 6 أحرف)';
-      } else if (err.code === 'auth/invalid-email') {
-        errorMsg = 'البريد الإلكتروني غير صالح';
+      const rawCode = String(err?.code || '').toLowerCase();
+      const rawMsg = String(err?.message || '').toLowerCase();
+      const isExpectedValidationErr =
+        rawCode === 'functions/already-exists' ||
+        rawCode === 'auth/email-already-in-use' ||
+        rawCode === 'auth/weak-password' ||
+        rawCode === 'functions/invalid-argument' ||
+        rawCode === 'auth/invalid-email' ||
+        rawMsg.includes('email-already') ||
+        rawMsg.includes('already exists') ||
+        rawMsg.includes('invalid-email');
+
+      if (isExpectedValidationErr) {
+        console.warn('Child creation validation notice:', rawCode || err?.message);
+      } else {
+        console.error('Error creating child user:', err);
       }
-      
+      let errorMsg = 'حدث خطأ أثناء إضافة حساب الابن';
+
+      if (rawCode === 'functions/already-exists' && err?.message) {
+        errorMsg = err.message;
+      } else if (
+        rawCode === 'auth/email-already-in-use' ||
+        rawMsg.includes('email-already') ||
+        rawMsg.includes('already exists')
+      ) {
+        errorMsg = 'هذا البريد الإلكتروني أو رقم الهاتف مستخدم بالفعل';
+      } else if (
+        rawCode === 'auth/weak-password' ||
+        rawMsg.includes('password') ||
+        rawCode === 'functions/invalid-argument'
+      ) {
+        errorMsg =
+          rawCode === 'auth/weak-password'
+            ? 'كلمة المرور ضعيفة جداً (يجب أن لا تقل عن 6 أحرف)'
+            : err?.message || 'كلمة المرور ضعيفة جداً (يجب أن لا تقل عن 6 أحرف)';
+      } else if (rawCode === 'auth/invalid-email' || rawMsg.includes('invalid-email')) {
+        errorMsg = 'البريد الإلكتروني غير صالح';
+      } else if (rawCode.includes('permission-denied') || rawMsg.includes('permission')) {
+        errorMsg = 'تعذّر ربط حساب الابن بسبب صلاحيات قاعدة البيانات بينما خدمة الخادم غير متاحة.';
+      }
+
       toast.error(errorMsg);
     } finally {
-      if (secondaryApp) {
-        await deleteApp(secondaryApp);
-      }
       setLoading(false);
     }
   };
@@ -1311,409 +1535,565 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
           </div>
         </div>
       ) : activeTab === 'lessons' ? (
-        <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500 text-right font-Tajawal">
-          {/* Top Preview Banner if no child linked */}
-          {children.length === 0 && (
-            <div className="rounded-[28px] border border-blue-100 bg-gradient-to-r from-blue-50 via-indigo-50/40 to-blue-50 p-6 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <div className="flex items-start md:items-center gap-3.5">
-                <div className="h-12 w-12 rounded-2xl bg-blue-brand text-white flex items-center justify-center shrink-0 shadow-md shadow-blue-900/10">
-                  <BookOpen size={24} />
-                </div>
-                <div>
-                  <h4 className="text-base font-black text-blue-dark flex items-center gap-2">
-                    <span>معاينة الدروس والمحتوى التعليمي</span>
-                    <span className="text-[0.65rem] font-bold bg-blue-100 text-blue-dark px-2 py-0.5 rounded-full">نمط المعاينة</span>
-                  </h4>
-                  <p className="text-xs font-bold text-gray-500 mt-1 leading-relaxed">
-                    أنت الآن تستعرض الدروس حسب المستويات. يمكنك ربط حساب ابنك أو إنشاء حساب جديد له للتمكن من متابعة تقدمه وتفعيل الاشتراكات.
-                  </p>
-                </div>
+        <div
+          dir="rtl"
+          className="w-full max-w-full overflow-x-hidden space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-300 text-right font-Tajawal"
+        >
+          {/* Smooth Top Header & Unified Child Selector */}
+          <div className="flex flex-col gap-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-2xl sm:text-3xl font-black text-blue-dark tracking-tight">
+                  دروس أبنائي
+                </h2>
+                <p className="text-sm font-medium text-gray-500 mt-1">
+                  تابع الدروس والتمارين التعليمية الخاصة بأبنائك بنفس تجربة المنصة الموحدة.
+                </p>
               </div>
-              <div className="flex items-center gap-2.5 shrink-0 w-full sm:w-auto">
+
+              {activeLessonsChild && activeLessonsChild.childData?.subscriptionStatus !== 'active' && (
                 <button
-                  onClick={() => setShowLinkModal(true)}
-                  className="flex-1 sm:flex-initial px-4 py-2.5 rounded-xl bg-blue-brand hover:bg-blue-dark text-white text-xs font-black transition-all flex items-center justify-center gap-1.5 shadow-sm"
+                  type="button"
+                  onClick={() => {
+                    setSelectedChildForReceipt(activeLessonsChild.childId);
+                    setSearchParams({ tab: 'wallet' });
+                  }}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gold-brand hover:bg-gold-light text-blue-dark text-xs font-black transition-colors shadow-sm whitespace-nowrap shrink-0 self-start sm:self-auto"
                 >
-                  <Users size={14} />
-                  <span>ربط حساب ابن</span>
+                  <Rocket size={15} />
+                  <span>تفعيل اشتراك {activeLessonsChild.childData?.firstName || 'الابن'}</span>
                 </button>
-                <button
-                  onClick={() => setShowCreateChildModal(true)}
-                  className="flex-1 sm:flex-initial px-4 py-2.5 rounded-xl bg-[#0A0D14] hover:bg-gray-900 text-white text-xs font-black transition-all flex items-center justify-center gap-1.5 shadow-sm"
-                >
-                  <Plus size={14} />
-                  <span>حساب جديد</span>
-                </button>
-              </div>
+              )}
             </div>
-          )}
 
-          <div className="space-y-8">
-            {/* Header, Child Selector and Level Selector */}
-            <div className="rounded-[32px] border border-gray-100 bg-white p-6 sm:p-8 shadow-sm space-y-6">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-                <div>
-                  <h3 className="text-2xl font-black text-blue-dark flex items-center gap-3 justify-start">
-                    <BookOpen size={28} className="text-blue-brand" />
-                    <span>دروس أبنائي التعليمية</span>
-                  </h3>
-                  <p className="text-gray-400 font-bold text-xs mt-1">
-                    تابع وتصفح الدروس التعليمية والفيديوهات وسلاسل التمارين حسب المستويات والمحاور
-                  </p>
-                </div>
+            {children.length > 0 && activeLessonsChild ? (
+              <div className="relative" ref={childSelectorRef}>
+                <button
+                  type="button"
+                  aria-expanded={isChildDropdownOpen}
+                  aria-label="اختيار الابن لعرض دروسه"
+                  onClick={() => setIsChildDropdownOpen(prev => !prev)}
+                  className="w-full rounded-2xl border border-gray-200 bg-white px-4 py-3.5 sm:px-5 sm:py-4 shadow-sm hover:border-blue-brand/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-brand transition-colors flex items-center justify-between gap-4 text-right"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                    <div className="h-11 w-11 rounded-xl bg-blue-dark text-gold-brand flex items-center justify-center font-black text-base shrink-0">
+                      {activeLessonsChild.childData?.displayName?.trim()?.charAt(0) || 'ت'}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                        <span className="text-sm sm:text-base font-black text-blue-dark truncate">
+                          {activeLessonsChild.childData?.displayName || 'تلميذ'}
+                        </span>
+                        <span className="text-gray-300" aria-hidden="true">·</span>
+                        <span className={cn(
+                          "inline-flex items-center gap-1 text-xs font-bold",
+                          activeLessonsChild.childData?.subscriptionStatus === 'active'
+                            ? "text-emerald-700"
+                            : "text-amber-700"
+                        )}>
+                          {activeLessonsChild.childData?.subscriptionStatus === 'active' ? (
+                            <CheckCircle2 size={13} className="shrink-0" />
+                          ) : (
+                            <Lock size={13} className="shrink-0" />
+                          )}
+                          <span>
+                            {activeLessonsChild.childData?.subscriptionStatus === 'active'
+                              ? 'اشتراك نشط'
+                              : 'غير مشترك'}
+                          </span>
+                        </span>
+                      </div>
+                      <p className="text-xs font-bold text-gray-500 mt-0.5 truncate">
+                        {getLevelLabel(activeLessonsChild.childData?.level || selectedLevelForLessons)}
+                      </p>
+                    </div>
+                  </div>
 
-                {/* Kids Selector pills */}
-                {children.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-bold text-gray-400 ml-1">التلميذ:</span>
-                    {children.map(c => {
-                      const isActive = c.childId === selectedChildIdForLessons;
+                  <div className="flex items-center gap-2 shrink-0 text-xs font-bold text-gray-400">
+                    {children.length > 1 && (
+                      <span className="hidden sm:inline whitespace-nowrap">تبديل الابن</span>
+                    )}
+                    <ChevronDown
+                      size={18}
+                      className={cn(
+                        "text-gray-400 transition-transform duration-200",
+                        isChildDropdownOpen && "rotate-180 text-blue-dark"
+                      )}
+                    />
+                  </div>
+                </button>
+
+                {isChildDropdownOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="قائمة الأبناء"
+                    className="absolute z-30 mt-2 w-full rounded-2xl border border-gray-200 bg-white p-2 shadow-xl shadow-blue-900/10 space-y-1"
+                  >
+                    {children.map((child) => {
+                      const isSelected = child.childId === activeLessonsChild.childId;
+                      const isSubActive = child.childData?.subscriptionStatus === 'active';
                       return (
                         <button
-                          key={c.childId}
+                          key={child.childId}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
                           onClick={() => {
-                            setSelectedChildIdForLessons(c.childId);
-                            if (c.childData?.level) {
-                              setSelectedLevelForLessons(c.childData.level);
+                            setSelectedChildIdForLessons(child.childId);
+                            if (child.childData?.level) {
+                              setSelectedLevelForLessons(child.childData.level);
                             }
+                            setSelectedSubjectForLessons('all');
+                            setIsChildDropdownOpen(false);
                           }}
                           className={cn(
-                            "flex items-center gap-2 px-4 py-2.5 rounded-2xl text-[0.8rem] font-black transition-all border",
-                            isActive
-                              ? "bg-blue-brand text-white border-blue-brand shadow-md"
-                              : "bg-gray-50 border-gray-100 text-gray-500 hover:bg-gray-100"
+                            "w-full rounded-xl px-3.5 py-3 flex items-center justify-between gap-3 text-right transition-colors",
+                            isSelected
+                              ? "bg-blue-dark text-white"
+                              : "hover:bg-gray-50 text-blue-dark"
                           )}
                         >
-                          <div className={cn(
-                            "h-6 w-6 rounded-lg flex items-center justify-center text-[0.7rem] font-bold uppercase",
-                            isActive ? "bg-white/20 text-white" : "bg-blue-50 text-blue-brand"
-                          )}>
-                            {c.childData?.displayName?.charAt(0) || '?'}
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <div className={cn(
+                              "h-9 w-9 rounded-lg flex items-center justify-center font-black text-sm shrink-0",
+                              isSelected
+                                ? "bg-white/15 text-gold-brand"
+                                : "bg-gray-100 text-blue-dark"
+                            )}>
+                              {child.childData?.displayName?.trim()?.charAt(0) || 'ت'}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-sm font-black truncate">
+                                {child.childData?.displayName || 'تلميذ'}
+                              </p>
+                              <p className={cn(
+                                "text-xs font-medium mt-0.5 truncate",
+                                isSelected ? "text-white/75" : "text-gray-500"
+                              )}>
+                                {getLevelLabel(child.childData?.level)} · {isSubActive ? 'اشتراك نشط' : 'غير مشترك'}
+                              </p>
+                            </div>
                           </div>
-                          <span>{c.childData?.displayName || 'تلميذ مجهول'}</span>
-                          <span className={cn(
-                            "text-[0.62rem] px-1.5 py-0.5 rounded",
-                            isActive ? "bg-white/10 text-white" : "bg-gray-200 text-gray-500"
-                          )}>
-                            {getLevelLabel(c.childData?.level)}
-                          </span>
+                          {isSelected && <Check size={16} className="text-gold-brand shrink-0" />}
                         </button>
                       );
                     })}
                   </div>
                 )}
               </div>
-
-              {/* Level Selector Tabs */}
-              <div className="border-t border-gray-100 pt-5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-black text-gray-500 uppercase tracking-wider flex items-center gap-1.5">
-                    <GraduationCap size={16} className="text-blue-brand" />
-                    المستوى الدراسي:
-                  </span>
-                  {activeLessonsChild?.childData?.level && selectedLevelForLessons !== activeLessonsChild.childData.level && (
-                    <button
-                      onClick={() => setSelectedLevelForLessons(activeLessonsChild.childData.level)}
-                      className="text-[0.72rem] font-bold text-blue-brand hover:underline"
-                    >
-                      العودة لمستوى {activeLessonsChild.childData.displayName || 'الابن'} ({getLevelLabel(activeLessonsChild.childData.level)})
-                    </button>
-                  )}
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {[
-                    { id: '7', label: '7 أساسي' },
-                    { id: '8', label: '8 أساسي' },
-                    { id: '9', label: '9 أساسي' },
-                    { id: '1sec', label: '1 ثانوي' },
-                    { id: '2sec', label: '2 ثانوي' },
-                    { id: '3sec', label: '3 ثانوي' },
-                    { id: '4sec', label: 'باكالوريا' }
-                  ].map(lvl => {
-                    const isSelected = selectedLevelForLessons === lvl.id;
-                    const isChildsLevel = activeLessonsChild?.childData?.level === lvl.id;
-                    return (
-                      <button
-                        key={lvl.id}
-                        onClick={() => setSelectedLevelForLessons(lvl.id)}
-                        className={cn(
-                          "px-4 py-2 rounded-xl text-xs font-black transition-all border flex items-center gap-1.5",
-                          isSelected
-                            ? "bg-blue-dark text-white border-blue-dark shadow-sm scale-102"
-                            : "bg-gray-50/80 hover:bg-gray-100 text-gray-600 border-gray-100"
-                        )}
-                      >
-                        <span>{lvl.label}</span>
-                        {isChildsLevel && (
-                          <span className={cn(
-                            "w-2 h-2 rounded-full",
-                            isSelected ? "bg-gold-brand" : "bg-blue-brand"
-                          )} title="مستوى الابن المحدد" />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* Grid content like student view */}
-            <div className="flex flex-col lg:flex-row gap-8">
-              {/* Sidebar/Filtering */}
-              <div className="w-full lg:w-[280px] shrink-0 space-y-4">
-                <div className="rounded-[28px] border border-gray-100 bg-white p-6 shadow-sm space-y-4">
-                  <p className="text-[0.65rem] font-black uppercase tracking-widest text-gray-400">تصنيف المحتوى</p>
-                  
-                  <div className="flex flex-col gap-2">
-                    {[
-                      { id: 'lesson', label: 'الدروس المشروحة', icon: BookOpen },
-                      { id: 'exercise', label: 'سلاسل التمارين', icon: FileText },
-                      { id: 'summer_review', label: 'مراجعة صيفية', icon: Sun },
-                      { id: 'introductory_session', label: 'حصص تمهيدية', icon: Sparkles },
-                      { id: 'assignment', label: 'فروض المراقبة', icon: FileText },
-                      { id: 'synthesis', label: 'الفروض التأليفية', icon: Award }
-                    ].map(subItem => {
-                      const Icon = subItem.icon;
-                      const active = lessonsType === subItem.id;
-                      return (
-                        <button
-                          key={subItem.id}
-                          onClick={() => setLessonsType(subItem.id)}
-                          className={cn(
-                            "flex items-center gap-3 w-full text-right px-4 py-3 rounded-2xl text-[0.8rem] font-black transition-all border",
-                            active
-                              ? "bg-blue-dark text-white border-blue-dark shadow-sm"
-                              : "bg-gray-50/50 text-gray-500 border-gray-100 hover:bg-gray-100/50 hover:text-blue-dark"
-                          )}
-                        >
-                          <Icon size={16} className={active ? "text-gold-brand" : "text-gray-400"} />
-                          <span className="flex-1">{subItem.label}</span>
-                        </button>
-                      );
-                    })}
+            ) : (
+              <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+                  <div className="h-11 w-11 rounded-xl bg-blue-dark text-gold-brand flex items-center justify-center shrink-0">
+                    <GraduationCap size={22} />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm sm:text-base font-black text-blue-dark">
+                      لم يتم ربط حساب ابن بعد
+                    </h3>
+                    <p className="text-xs font-medium text-gray-500 mt-0.5 leading-relaxed">
+                      يمكنك استعراض المحتوى المجاني حالياً أو ربط حساب ابنك لعرض مستواه واشتراكاته.
+                    </p>
                   </div>
                 </div>
 
-                {/* Student / Preview Info Card */}
-                <div className="rounded-[28px] border border-gray-100 bg-gray-50 p-6 space-y-3">
-                  <p className="text-[0.65rem] font-black uppercase tracking-widest text-gray-400">
-                    {activeLessonsChild ? "حالة التلميذ" : "وضع المعاينة"}
-                  </p>
-                  
-                  {activeLessonsChild ? (
-                    <>
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-gray-500">التلميذ:</span>
-                        <span className="text-xs font-black text-blue-dark">{activeLessonsChild.childData?.displayName}</span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-gray-500">المستوى المختار:</span>
-                        <span className="text-xs font-black text-blue-brand">{getLevelLabel(selectedLevelForLessons)}</span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-gray-500">حالة الاشتراك:</span>
-                        <span className={cn(
-                          "text-xs font-black px-2.5 py-0.5 rounded-full",
-                          activeLessonsChild?.childData?.subscriptionStatus === 'active' 
-                            ? "bg-emerald-50 text-emerald-600 border border-emerald-100" 
-                            : "bg-amber-50 text-amber-600 border border-amber-100"
-                        )}>
-                          {activeLessonsChild?.childData?.subscriptionStatus === 'active' ? 'نشط' : 'غير نشط'}
-                        </span>
-                      </div>
-                      {activeLessonsChild?.childData?.subscriptionStatus !== 'active' && (
-                        <div className="pt-2">
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  <select
+                    aria-label="المستوى للمعاينة"
+                    value={selectedLevelForLessons}
+                    onChange={(e) => setSelectedLevelForLessons(e.target.value)}
+                    className="rounded-xl border border-gray-200 bg-gray-50 px-3.5 py-2.5 text-xs font-bold text-blue-dark outline-none focus:border-blue-brand"
+                  >
+                    <option value="7">السابعة أساسي</option>
+                    <option value="8">الثامنة أساسي</option>
+                    <option value="9">التاسعة أساسي</option>
+                    <option value="1sec">الأولى ثانوي</option>
+                    <option value="2sec">الثانية ثانوي</option>
+                    <option value="3sec">الثالثة ثانوي</option>
+                    <option value="4sec">باكالوريا</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setShowLinkModal(true)}
+                    className="px-4 py-2.5 rounded-xl bg-blue-dark hover:bg-[#0A0D14] text-white text-xs font-black transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Users size={14} />
+                    <span>ربط حساب ابن</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateChildModal(true)}
+                    className="px-4 py-2.5 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-blue-dark text-xs font-black transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Plus size={14} />
+                    <span>حساب جديد</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Unified Courses.tsx Presentation Shell */}
+          {(() => {
+            const availableSubjects: string[] = Array.from(
+              new Set<string>(
+                lessonsContent
+                  .map((item) => String(item.chapter || 'الرياضيات').trim())
+                  .filter(Boolean)
+              )
+            );
+
+            const normalizedSearch = lessonsSearchTerm.trim().toLowerCase();
+            const filteredLessons = lessonsContent.filter((item) => {
+              const subjectName = String(item.chapter || 'الرياضيات').trim();
+              const matchesSubject =
+                selectedSubjectForLessons === 'all' || subjectName === selectedSubjectForLessons;
+              if (!matchesSubject) return false;
+              if (!normalizedSearch) return true;
+              const titleText = formatContentTitle(item).toLowerCase();
+              return (
+                titleText.includes(normalizedSearch) ||
+                String(item.title || '').toLowerCase().includes(normalizedSearch) ||
+                subjectName.toLowerCase().includes(normalizedSearch)
+              );
+            });
+
+            const educationalCategories = [
+              { id: 'lesson', label: 'الدروس المشروحة', icon: BookOpen },
+              { id: 'exercise', label: 'سلاسل التمارين', icon: FileText },
+              { id: 'summer_review', label: 'مراجعة صيفية', icon: Sun },
+              { id: 'introductory_session', label: 'حصص تمهيدية', icon: Sparkles },
+            ];
+
+            const examCategories = [
+              { id: 'assignment', label: 'فروض المراقبة', icon: FileText },
+              { id: 'synthesis', label: 'الفروض التأليفية', icon: Award },
+            ];
+
+            const allCategories = [...educationalCategories, ...examCategories];
+
+            const curriculumSections = [
+              { id: 'algebra', label: 'الجبر / ALGÈBRE' },
+              { id: 'geometry', label: 'الهندسة / GÉOMÉTRIE' },
+              { id: 'stats', label: 'إحصاءات واحتمالات / STATISTIQUES' },
+              { id: 'general', label: 'عام / GÉNÉRAL' },
+            ];
+
+            const getContentTypeLabel = (itemType: string) => {
+              switch (itemType) {
+                case 'lesson':
+                  return 'درس فيديو';
+                case 'summer_review':
+                  return 'مراجعة صيفية';
+                case 'introductory_session':
+                  return 'حصة تمهيدية';
+                case 'exercise':
+                  return 'سلسلة تمارين';
+                default:
+                  return 'نموذج فرض';
+              }
+            };
+
+            return (
+              <div className="flex flex-col lg:flex-row rounded-[28px] border border-gray-100 bg-gray-50/50 overflow-hidden shadow-sm min-h-[620px]">
+                {/* Unified Desktop Sidebar matching Courses.tsx */}
+                <aside className="w-[290px] border-l border-gray-100 bg-white hidden lg:flex flex-col shrink-0">
+                  <div className="p-6 border-b border-gray-50 bg-gradient-to-br from-blue-dark to-blue-mid text-white space-y-2">
+                    <span className="text-[0.68rem] font-black tracking-wide text-white/60 block">
+                      المستوى الدراسي الحالي
+                    </span>
+                    <div className="rounded-2xl bg-white/10 border border-white/10 px-4 py-3">
+                      <p className="text-sm font-black text-gold-brand truncate">
+                        {getLevelLabel(selectedLevelForLessons)}
+                      </p>
+                      <p className="text-xs font-medium text-white/75 mt-1 truncate">
+                        {activeLessonsChild
+                          ? `${activeLessonsChild.childData?.displayName || 'تلميذ'} · ${activeLessonsChild.childData?.subscriptionStatus === 'active' ? 'اشتراك نشط' : 'غير مشترك'}`
+                          : 'وضع المعاينة المجانية'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-5 space-y-6">
+                    <div className="space-y-1.5">
+                      <p className="px-3 text-[0.68rem] font-black tracking-wider text-gray-400 mb-2">
+                        المحتوى التعليمي
+                      </p>
+                      {educationalCategories.map((cat) => {
+                        const Icon = cat.icon;
+                        const active = lessonsType === cat.id;
+                        return (
                           <button
-                            onClick={() => {
-                              setSelectedChildForReceipt(activeLessonsChild.childId);
-                              setSearchParams({ tab: 'wallet' });
-                            }}
-                            className="w-full py-2.5 rounded-xl bg-gold-brand hover:bg-gold-light text-blue-dark text-[0.7rem] font-black transition-all text-center flex items-center justify-center gap-1 shadow-sm"
+                            key={cat.id}
+                            type="button"
+                            onClick={() => setLessonsType(cat.id)}
+                            className={cn(
+                              "w-full flex items-center gap-3.5 p-3 rounded-xl transition-colors whitespace-nowrap shrink-0",
+                              active
+                                ? "bg-blue-light text-white shadow-md shadow-blue-500/10"
+                                : "text-gray-500 hover:bg-gray-50 hover:text-blue-dark"
+                            )}
                           >
-                            <Rocket size={12} />
-                            <span>تفعيل الاشتراك</span>
+                            <Icon size={18} className={cn("shrink-0", active ? "text-white" : "text-gray-400")} />
+                            <span className="text-[0.92rem] font-bold truncate">{cat.label}</span>
                           </button>
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-gray-500">المستوى المستعرض:</span>
-                        <span className="text-xs font-black text-blue-brand">{getLevelLabel(selectedLevelForLessons)}</span>
-                      </div>
-                      <p className="text-[0.72rem] text-gray-500 leading-relaxed font-bold">
-                        أنت الآن تستعرض الدروس كمعاينة. يمكنك ربط حساب ابنك لتسجيله وتفعيل الوصول.
+                        );
+                      })}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <p className="px-3 text-[0.68rem] font-black tracking-wider text-gray-400 mb-2">
+                        الفروض والاختبارات
+                      </p>
+                      {examCategories.map((cat) => {
+                        const Icon = cat.icon;
+                        const active = lessonsType === cat.id;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => setLessonsType(cat.id)}
+                            className={cn(
+                              "w-full flex items-center gap-3.5 p-3 rounded-xl transition-colors whitespace-nowrap shrink-0",
+                              active
+                                ? "bg-blue-light text-white shadow-md shadow-blue-500/10"
+                                : "text-gray-500 hover:bg-gray-50 hover:text-blue-dark"
+                            )}
+                          >
+                            <Icon size={18} className={cn("shrink-0", active ? "text-white" : "text-gray-400")} />
+                            <span className="text-[0.92rem] font-bold truncate">{cat.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="p-5 border-t border-gray-50 bg-gray-50/30">
+                    <div className="rounded-2xl bg-blue-dark p-4 text-white">
+                      <p className="text-[0.68rem] font-bold text-blue-light mb-1">متابعة الولي</p>
+                      <p className="text-xs font-medium text-white/75 leading-relaxed mb-3">
+                        {activeLessonsChild && activeLessonsChild.childData?.subscriptionStatus !== 'active'
+                          ? `فعّل اشتراك ${activeLessonsChild.childData?.firstName || 'الابن'} لفتح جميع الدروس والتمارين.`
+                          : 'يمكنك متابعة حضور الأبناء وجداول الحصص المباشرة من لوحة التحكم.'}
                       </p>
                       <button
-                        onClick={() => setShowLinkModal(true)}
-                        className="w-full py-2.5 rounded-xl bg-blue-brand hover:bg-blue-dark text-white text-[0.7rem] font-black transition-all text-center flex items-center justify-center gap-1 shadow-sm"
+                        type="button"
+                        onClick={() => {
+                          if (activeLessonsChild && activeLessonsChild.childData?.subscriptionStatus !== 'active') {
+                            setSelectedChildForReceipt(activeLessonsChild.childId);
+                            setSearchParams({ tab: 'wallet' });
+                          } else {
+                            setSearchParams({ tab: 'children' });
+                          }
+                        }}
+                        className="w-full py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-black transition-colors whitespace-nowrap shrink-0"
                       >
-                        <Users size={12} />
-                        <span>ربط حساب ابن الآن</span>
+                        {activeLessonsChild && activeLessonsChild.childData?.subscriptionStatus !== 'active'
+                          ? 'تفعيل الاشتراك الآن'
+                          : 'إدارة حسابات الأبناء'}
                       </button>
                     </div>
-                  )}
-                </div>
-              </div>
+                  </div>
+                </aside>
 
-              {/* Lessons Content Stage */}
-              <div className="flex-1 space-y-6">
-                {/* Search and Metadata Bar */}
-                <div className="rounded-[28px] border border-gray-100 bg-white p-4 px-6 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div className="relative flex-1 max-w-md">
-                    <input 
-                      type="text" 
-                      value={lessonsSearchTerm} 
-                      onChange={e => setLessonsSearchTerm(e.target.value)} 
-                      className="w-full rounded-2xl border border-gray-100 bg-gray-50/50 p-3 pr-10 text-xs font-bold outline-none focus:border-blue-light focus:bg-white transition-all" 
-                      placeholder="ابحث عن درس، محور، أو تمرين..." 
-                    />
-                    <Search className="absolute right-3.5 top-1/2 -translate-y-1/2 text-gray-400" size={16} />
+                {/* Main Content Area matching Courses.tsx */}
+                <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+                  {/* Search & Filter Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 bg-white p-4 sm:p-5 sm:px-7 shadow-sm relative z-10">
+                    <div className="relative flex-1 min-w-[220px] max-w-xl">
+                      <input
+                        type="text"
+                        value={lessonsSearchTerm}
+                        onChange={(e) => setLessonsSearchTerm(e.target.value)}
+                        className="w-full rounded-[20px] border border-gray-100 bg-gray-50/50 p-3.5 pr-12 pl-10 text-sm font-bold text-blue-dark outline-none focus:border-blue-light focus:bg-white transition-all shadow-inner"
+                        placeholder="ابحث عن درس، محور، أو تمرين..."
+                      />
+                      <Search
+                        className="absolute right-4 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none"
+                        size={18}
+                      />
+                      {lessonsSearchTerm && (
+                        <button
+                          type="button"
+                          aria-label="مسح البحث"
+                          onClick={() => setLessonsSearchTerm('')}
+                          className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-blue-dark p-1"
+                        >
+                          <X size={15} />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0">
+                      {availableSubjects.length > 1 && (
+                        <select
+                          aria-label="تصفية حسب المادة أو المحور"
+                          value={selectedSubjectForLessons}
+                          onChange={(e) => setSelectedSubjectForLessons(e.target.value)}
+                          className="rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-xs font-black text-blue-dark outline-none focus:border-blue-brand cursor-pointer"
+                        >
+                          <option value="all">كل المواد والمحاور</option>
+                          {availableSubjects.map((subjectName) => (
+                            <option key={subjectName} value={subjectName}>
+                              {subjectName}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
+                      <span className="text-xs font-black text-gray-500 tabular-nums whitespace-nowrap">
+                        {filteredLessons.length} عنصر متوفر
+                      </span>
+                    </div>
                   </div>
 
-                  <div className="flex items-center gap-2 self-end sm:self-auto text-[0.7rem] font-black text-gray-400 bg-gray-50 px-3.5 py-1.5 rounded-full border border-gray-100">
-                    <div className="h-1.5 w-1.5 rounded-full bg-green-500 animate-pulse" />
-                    <span>{lessonsContent.filter(c => c.title?.toLowerCase().includes(lessonsSearchTerm.toLowerCase()) || c.chapter?.toLowerCase().includes(lessonsSearchTerm.toLowerCase())).length} عنصر متوفر</span>
+                  {/* Mobile Category Tabs (matching Courses.tsx lg:hidden bar) */}
+                  <div
+                    className="lg:hidden flex items-center justify-start gap-2 overflow-x-auto px-4 py-3 bg-white border-b border-gray-100 shrink-0"
+                    style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
+                  >
+                    <div className="flex gap-2 min-w-max">
+                      {allCategories.map((subItem) => {
+                        const Icon = subItem.icon;
+                        const active = lessonsType === subItem.id;
+                        return (
+                          <button
+                            key={subItem.id}
+                            type="button"
+                            onClick={() => setLessonsType(subItem.id)}
+                            className={cn(
+                              "flex items-center gap-2 px-4 py-2.5 rounded-2xl text-[0.78rem] font-bold transition-colors border whitespace-nowrap shrink-0",
+                              active
+                                ? "bg-blue-dark text-white border-blue-dark shadow-sm"
+                                : "bg-gray-50/60 text-gray-500 border-gray-100 hover:bg-gray-100/70 hover:text-blue-dark"
+                            )}
+                          >
+                            <Icon size={14} className={active ? "text-gold-brand" : "text-gray-400"} />
+                            <span>{subItem.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
 
-                {/* Lessons List */}
-                {lessonsLoading ? (
-                  <div className="rounded-[32px] border border-gray-100 bg-white p-20 text-center shadow-sm">
-                    <Loader2 className="mx-auto animate-spin text-blue-brand mb-4" size={40} />
-                    <p className="text-xs font-black text-gray-400 uppercase tracking-widest">جاري تحميل الدروس...</p>
-                  </div>
-                ) : (
-                  (() => {
-                    const filteredLessons = lessonsContent.filter(c => 
-                      c.title?.toLowerCase().includes(lessonsSearchTerm.toLowerCase()) || 
-                      c.chapter?.toLowerCase().includes(lessonsSearchTerm.toLowerCase())
-                    );
-
-                    if (filteredLessons.length === 0) {
-                      return (
-                        <div className="rounded-[32px] border border-gray-100 bg-white p-16 text-center shadow-sm text-gray-300">
-                          <BookOpen size={48} className="mx-auto text-gray-200 mb-4" />
-                          <p className="font-black text-lg text-blue-dark/20 italic">لم نجد أي دروس مخصصة لـ {getLevelLabel(selectedLevelForLessons)} حالياً</p>
-                          <p className="text-xs font-bold text-gray-400 mt-1">تأكد من اختيار تصنيف آخر أو مستوى دراسي آخر</p>
+                  {/* Grouped Lessons List matching Courses.tsx */}
+                  <div className="flex-1 overflow-y-auto p-4 sm:p-6 md:p-8">
+                    {lessonsLoading ? (
+                      <div className="flex min-h-[380px] items-center justify-center">
+                        <div className="text-center">
+                          <Loader2 className="mx-auto animate-spin text-blue-light" size={44} />
+                          <p className="mt-4 text-xs font-black text-gray-400">
+                            جاري تحميل المحتوى...
+                          </p>
                         </div>
-                      );
-                    }
+                      </div>
+                    ) : filteredLessons.length > 0 ? (
+                      <div className="space-y-12 pb-8">
+                        {curriculumSections.map((cat) => {
+                          const catItems = filteredLessons.filter((item) => {
+                            const itemCat = item.category || 'general';
+                            return itemCat === cat.id;
+                          });
 
-                    // Group by categories
-                    const categories = [
-                      { id: 'algebra', label: 'الجبر / ALGÈBRE' },
-                      { id: 'geometry', label: 'الهندسة / GÉOMÉTRIE' },
-                      { id: 'stats', label: 'إحصاءات واحتمالات / STATISTIQUES' },
-                      { id: 'general', label: 'عام / GÉNÉRAL' },
-                    ];
-
-                    return (
-                      <div className="space-y-12">
-                        {categories.map(cat => {
-                          const catItems = filteredLessons.filter(item => (item.category || 'general') === cat.id);
                           if (catItems.length === 0) return null;
 
                           return (
-                            <div key={cat.id} className="space-y-4">
-                              <div className="flex items-center gap-4">
-                                <h3 className="text-xs font-black text-blue-dark tracking-wider bg-blue-50 px-3.5 py-1 rounded-full">{cat.label}</h3>
-                                <div className="h-px flex-1 bg-gray-100" />
+                            <div key={cat.id} className="space-y-6">
+                              <div className="flex items-center gap-4 sm:gap-6">
+                                <div className="h-px flex-1 bg-gradient-to-l from-transparent via-gray-200 to-gray-200" />
+                                <div className="flex flex-col items-center shrink-0">
+                                  <h3 className="text-base sm:text-xl font-black text-blue-dark tracking-tight text-center">
+                                    {cat.label}
+                                  </h3>
+                                  <div className="h-1 w-8 bg-gold-brand mt-1 rounded-full" />
+                                </div>
+                                <div className="h-px flex-1 bg-gradient-to-r from-transparent via-gray-200 to-gray-200" />
                               </div>
 
-                              <div className="grid gap-4">
+                              <div className="flex flex-col gap-4">
                                 {catItems.map((item, idx) => {
                                   const childHasAccess = hasAccess(item.level, item.isFree);
+                                  const subjectLabel = String(item.chapter || 'الرياضيات').trim();
+
+                                  const handleOpenLesson = () => {
+                                    if (childHasAccess) {
+                                      setLessonsViewerItem(item);
+                                    } else {
+                                      setLockedPromptItem(item);
+                                    }
+                                  };
+
                                   return (
-                                    <div 
-                                      key={item.id} 
-                                      className="group relative flex flex-col md:flex-row items-center gap-5 p-4 rounded-[24px] border border-gray-100 bg-white transition-all duration-300 hover:shadow-md"
+                                    <div
+                                      key={item.id}
+                                      className="group relative flex flex-col md:flex-row items-center gap-5 p-4 rounded-[28px] border border-gray-100 bg-white transition-all duration-300 hover:shadow-[0_15px_40px_rgba(0,0,0,0.06)] hover:-translate-y-0.5 min-w-0"
                                     >
-                                      {/* Thumbnail / Action block */}
-                                      <div 
-                                        onClick={() => {
-                                          if (childHasAccess) {
-                                            setLessonsViewerItem(item);
-                                          } else {
-                                            toast.error('هذا الدرس يتطلب اشتراكاً فعالاً. يمكنك ربط أو إنشاء حساب ابن لتفعيل الاشتراك.');
-                                          }
-                                        }}
-                                        className="relative w-full md:w-[150px] aspect-[16/10] rounded-2xl bg-blue-dark cursor-pointer overflow-hidden shrink-0"
+                                      {/* Thumbnail */}
+                                      <button
+                                        type="button"
+                                        onClick={handleOpenLesson}
+                                        aria-label={childHasAccess ? `فتح ${formatContentTitle(item)}` : `محتوى مقفل: ${formatContentTitle(item)}`}
+                                        className="relative w-full md:w-[180px] rounded-[20px] cursor-pointer overflow-hidden shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-brand"
                                       >
-                                        {extractYTId(item.videoUrls?.[0] || item.videoUrl) ? (
-                                          <img 
-                                            src={`https://img.youtube.com/vi/${extractYTId(item.videoUrls?.[0] || item.videoUrl)}/hqdefault.jpg`} 
-                                            className="h-full w-full object-cover opacity-80 group-hover:opacity-100 transition-all duration-500" 
-                                            alt={item.title}
-                                            referrerPolicy="no-referrer"
-                                          />
-                                        ) : (
-                                          <div className="flex h-full items-center justify-center text-white/20">
-                                            <FileText size={28} strokeWidth={1.5} />
-                                          </div>
-                                        )}
-                                        <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent opacity-40" />
-                                        
-                                        {item.isFree && (
-                                          <span className="absolute top-2 right-2 rounded-md bg-gold-brand px-1.5 py-0.5 text-[0.5rem] font-black text-blue-dark">مجاني</span>
-                                        )}
+                                        <LessonMiniature
+                                          item={item}
+                                          isLocked={!childHasAccess}
+                                          variant="row"
+                                          showTypeBadge={false}
+                                        />
+                                      </button>
 
-                                        {childHasAccess && (
-                                          <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all duration-300">
-                                            <div className="h-8 w-8 rounded-full bg-white text-blue-dark flex items-center justify-center shadow-lg">
-                                              <Play fill="currentColor" size={12} className="mr-0.5" />
-                                            </div>
-                                          </div>
-                                        )}
+                                      {/* Content Info & Action */}
+                                      <div className="flex-1 min-w-0 flex flex-col md:flex-row items-center gap-5 w-full">
+                                        {/* Order Box */}
+                                        <div className="flex flex-col items-center justify-center h-12 w-12 rounded-2xl bg-gray-50 border border-gray-100 text-blue-dark shrink-0">
+                                          <span className="text-[0.6rem] font-black text-gray-400 leading-none mb-1">
+                                            {item.type === 'summer_review'
+                                              ? 'المحور'
+                                              : item.type === 'introductory_session'
+                                                ? 'الحصة'
+                                                : 'الرقم'}
+                                          </span>
+                                          <span className="text-sm font-black leading-none tabular-nums">
+                                            {item.order || idx + 1}
+                                          </span>
+                                        </div>
 
-                                        {!childHasAccess && (
-                                          <div className="absolute inset-0 bg-blue-dark/70 backdrop-blur-[1px] flex items-center justify-center">
-                                            <Lock size={14} className="text-gold-brand" />
-                                          </div>
-                                        )}
-                                      </div>
-
-                                      {/* Content Meta Info */}
-                                      <div className="flex-1 min-w-0 flex flex-col md:flex-row items-center gap-4 w-full">
-                                        <div className="flex-1 text-center md:text-right min-w-0 space-y-1">
-                                          <div className="flex items-center justify-center md:justify-start gap-1.5">
-                                            <span className="text-[0.62rem] font-black text-blue-brand uppercase">{item.chapter}</span>
-                                            <span className="w-1 h-1 rounded-full bg-gray-200" />
-                                            <span className="text-[0.62rem] font-bold text-gray-400">
-                                              {item.type === 'lesson' ? 'درس فيديو' : item.type === 'summer_review' ? 'مراجعة صيفية' : item.type === 'introductory_session' ? 'حصة تمهيدية' : item.type === 'exercise' ? 'سلسلة تمارين' : 'نموذج فرض'}
+                                        <div className="flex-1 text-center md:text-right min-w-0 w-full">
+                                          <div className="flex flex-wrap items-center justify-center md:justify-start gap-2 mb-1.5 text-[0.7rem]">
+                                            <span className="font-black text-blue-light">
+                                              {subjectLabel}
+                                            </span>
+                                            <span className="text-gray-300" aria-hidden="true">·</span>
+                                            <span className="font-bold text-gray-400">
+                                              {getContentTypeLabel(item.type)}
                                             </span>
                                           </div>
-                                          <h4 className="text-[0.85rem] font-black text-blue-dark truncate leading-tight group-hover:text-blue-brand transition-colors">
+                                          <h4 className="text-[0.95rem] font-black text-blue-dark truncate leading-tight tracking-tight group-hover:text-blue-brand transition-colors">
                                             {formatContentTitle(item)}
                                           </h4>
                                         </div>
 
                                         <div className="shrink-0 w-full md:w-auto">
-                                          <button 
-                                            onClick={() => {
-                                              if (childHasAccess) {
-                                                setLessonsViewerItem(item);
-                                              } else {
-                                                toast.error('هذا الدرس يتطلب اشتراكاً فعالاً. يمكنك ربط أو إنشاء حساب ابن لتفعيل الاشتراك.');
-                                              }
-                                            }}
+                                          <button
+                                            type="button"
+                                            onClick={handleOpenLesson}
                                             className={cn(
-                                              "w-full md:w-[120px] flex items-center justify-center gap-2 rounded-xl py-2.5 text-[0.75rem] font-black transition-all",
-                                              childHasAccess 
-                                                ? "bg-blue-brand hover:bg-blue-dark text-white shadow-sm" 
-                                                : "bg-gray-50 text-gray-400 border border-gray-100"
+                                              "w-full md:w-[140px] flex items-center justify-center gap-2 rounded-[18px] py-3.5 text-[0.8rem] font-black transition-all duration-200 whitespace-nowrap shrink-0",
+                                              childHasAccess
+                                                ? "bg-blue-dark text-white hover:bg-blue-brand shadow-lg hover:shadow-blue-900/20"
+                                                : "bg-amber-50/80 text-blue-dark border border-amber-200/80 hover:bg-gold-brand hover:border-gold-brand"
                                             )}
                                           >
                                             {childHasAccess ? (
                                               <>
-                                                <Play size={10} fill="currentColor" />
-                                                <span>عرض الدرس</span>
+                                                <Play size={12} fill="currentColor" />
+                                                <span>شاهد الآن</span>
                                               </>
                                             ) : (
                                               <>
-                                                <Lock size={10} />
-                                                <span>مغلق</span>
+                                                <Lock size={12} className="text-amber-600" />
+                                                <span>محتوى مقفل</span>
                                               </>
                                             )}
                                           </button>
@@ -1727,12 +2107,37 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
                           );
                         })}
                       </div>
-                    );
-                  })()
-                )}
+                    ) : (
+                      <div className="flex min-h-[380px] items-center justify-center flex-col text-center px-4">
+                        <div className="h-20 w-20 rounded-full bg-white border border-gray-100 flex items-center justify-center mb-5 shadow-sm">
+                          <BookOpen size={36} strokeWidth={1.2} className="text-gray-300" />
+                        </div>
+                        <p className="font-black text-lg text-blue-dark/60">
+                          لم نجد محتوى يطابق بحثك
+                        </p>
+                        <p className="text-sm font-medium text-gray-400 mt-1.5">
+                          جرّب البحث بكلمات أخرى أو اختيار قسم آخر لمحتوى {getLevelLabel(selectedLevelForLessons)}
+                        </p>
+                        {(lessonsSearchTerm || selectedSubjectForLessons !== 'all' || lessonsType !== 'lesson') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLessonsSearchTerm('');
+                              setSelectedSubjectForLessons('all');
+                              setLessonsType('lesson');
+                            }}
+                            className="mt-5 px-6 py-2.5 rounded-xl bg-blue-dark text-white text-xs font-black hover:bg-blue-brand transition-colors whitespace-nowrap shrink-0"
+                          >
+                            إعادة ضبط البحث
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
+            );
+          })()}
         </div>
       ) : activeTab === 'children' ? (
         <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
@@ -2526,6 +2931,27 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
           </div>
         )}
       </AnimatePresence>
+
+      <LockedLessonModal
+        item={lockedPromptItem}
+        onClose={() => setLockedPromptItem(null)}
+        userRole="parent"
+        childName={activeLessonsChild?.childData?.displayName}
+        levelLabel={getLevelLabel(lockedPromptItem?.level || activeLessonsChild?.childData?.level || selectedLevelForLessons)}
+        ctaLabel={
+          activeLessonsChild
+            ? undefined
+            : 'ربط حساب ابن وتفعيل الاشتراك'
+        }
+        onSubscribe={() => {
+          if (activeLessonsChild?.childId) {
+            setSelectedChildForReceipt(activeLessonsChild.childId);
+            setSearchParams({ tab: 'wallet' });
+          } else {
+            setSearchParams({ tab: 'children' });
+          }
+        }}
+      />
     </>
   );
 }

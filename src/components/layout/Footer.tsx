@@ -1,16 +1,19 @@
 import { Link } from 'react-router-dom';
 import { Facebook, Youtube, Send, Twitter, Instagram, Mail } from 'lucide-react';
+import BrandLogo from '@/src/components/common/BrandLogo';
+import WhatsAppButton, { WhatsAppIcon } from '@/src/components/common/WhatsAppButton';
+import { ACADEMY_CONTACT, buildWhatsAppUrl } from '@/src/constants/contact';
 
 export default function Footer() {
+  const whatsappUrl = buildWhatsAppUrl();
+
   return (
-    <footer className="bg-blue-dark text-white/70 py-15 pt-15">
+    <footer className="bg-blue-dark text-white/70 pt-14 pb-[calc(5.5rem+var(--masar-safe-bottom))] sm:py-16">
       <div className="container mx-auto px-5">
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-10 mb-12">
           <div className="footer-brand">
             <div className="flex items-center gap-3 mb-4">
-              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-white p-1 shadow-sm shrink-0">
-                <img src="/logo.png" alt="مسار التميز" className="h-full w-full object-contain" onError={(e) => (e.currentTarget.style.display = 'none')} />
-              </div>
+              <BrandLogo className="h-11 w-12 rounded-xl p-1" />
               <div className="logo-text text-white">
                 <h1 className="text-[1rem] font-bold">أكاديمية مسار التميز</h1>
               </div>
@@ -52,9 +55,12 @@ export default function Footer() {
               <a href="https://t.me/masartamayoz" target="_blank" rel="noreferrer" className="flex items-center gap-2 text-[0.88rem] hover:text-gold-light transition-colors">
                 <Send size={16} /> تيليغرام
               </a>
-              <a href="mailto:academy.masartamayoz@gmail.com" className="flex items-center gap-2 text-[0.88rem] hover:text-gold-light transition-colors">
+              <a href={`mailto:${ACADEMY_CONTACT.email}`} className="flex items-center gap-2 text-[0.88rem] hover:text-gold-light transition-colors">
                 <Mail size={16} /> البريد الإلكتروني
               </a>
+              <div className="pt-2">
+                <WhatsAppButton variant="full" className="w-full sm:w-auto justify-center" />
+              </div>
             </div>
           </div>
         </div>
@@ -62,6 +68,9 @@ export default function Footer() {
         <div className="pt-6 border-t border-white/10 flex flex-col md:flex-row justify-between items-center gap-3.5 text-[0.85rem]">
           <span>© 2026 أكاديمية مسار التميز. جميع الحقوق محفوظة.</span>
           <div className="flex gap-2.5">
+            <a href={whatsappUrl} target="_blank" rel="noopener noreferrer" aria-label="واتساب" className="w-9 h-9 rounded-lg bg-[#16a34a]/80 flex items-center justify-center text-white hover:bg-[#22c55e] transition-all">
+              <WhatsAppIcon className="h-[18px] w-[18px]" />
+            </a>
             <a href="https://www.facebook.com/masartamayoz" target="_blank" rel="noreferrer" className="w-9 h-9 rounded-lg bg-white/10 flex items-center justify-center text-white/70 hover:bg-gold-brand hover:text-blue-dark transition-all">
               <Facebook size={18} />
             </a>

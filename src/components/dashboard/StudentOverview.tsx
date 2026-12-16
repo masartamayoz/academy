@@ -1,6 +1,13 @@
-import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
-import { db, handleFirestoreError, OperationType } from '@/src/lib/firebase';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  auth,
+  db,
+  classifyFirestoreError,
+  reportFirestoreListenerError,
+  OperationType,
+  type FirestoreClassifiedError,
+} from '@/src/lib/firebase';
 import { collection, query, where, limit, onSnapshot, addDoc, serverTimestamp, doc } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import { 
@@ -29,18 +36,21 @@ import {
   Upload,
   Image as ImageIcon,
   FileText,
-  Eye,
   Rocket, Users,
   Play, ChevronDown,
-  Mail, MessageCircle, Facebook, Youtube, Send
+  Mail, MessageCircle, Facebook, Youtube, Send,
+  RefreshCw
 } from 'lucide-react';
 import { cn, formatContentTitle } from '@/src/lib/utils';
 import { toast } from 'sonner';
 import CountdownTimer from '../common/CountdownTimer';
+import LessonMiniature from '../common/LessonMiniature';
+import LockedLessonModal from '../common/LockedLessonModal';
 import { useContentAccess } from '@/src/lib/accessControl';
+import { uploadReceiptImage } from '@/src/lib/cloudinaryService';
+import { mergeCatalogWithFreeVideos } from '@/src/lib/videoCatalog';
 
 import { SUBSCRIPTION_PLANS, PAYMENT_METHODS } from '@/src/constants';
-import { useSearchParams } from 'react-router-dom';
 
 interface Props {
   activeTab: string;
@@ -48,22 +58,191 @@ interface Props {
   user: User;
 }
 
+interface GroupScheduleSlot {
+  day: string;
+  startTime: string;
+  endTime: string;
+}
+
+interface StudentGroupDoc {
+  id: string;
+  name: string;
+  level: string;
+  teacherId?: string;
+  description?: string;
+  whatsappLink?: string;
+  meetLink?: string;
+  schedule: GroupScheduleSlot[];
+  isActive?: boolean;
+}
+
+type ListenerErrorKey =
+  | 'videos'
+  | 'wallet'
+  | 'group'
+  | 'freeSessions'
+  | 'receipts'
+  | 'groupSessions';
+
+interface ScopedData<T> {
+  uid: string;
+  scope: string;
+  data: T;
+}
+
+interface ActiveScopes {
+  uid: string;
+  videos: string;
+  wallet: string;
+  group: string;
+  freeSessions: string;
+  receipts: string;
+  groupSessions: string;
+}
+
+interface ScopedListenerErrors {
+  uid: string;
+  scopes: Record<ListenerErrorKey, string>;
+  errors: Partial<Record<ListenerErrorKey, FirestoreClassifiedError>>;
+}
+
+interface ScopedVideosLoading {
+  uid: string;
+  scope: string;
+  loading: boolean;
+}
+
+interface ScopedUploadingState {
+  uid: string;
+  uploading: boolean;
+}
+
+interface ScopedReceiptDraft {
+  uid: string;
+  receiptFile: string;
+  selectedPlanForSub: any;
+  selectedMethod: string;
+}
+
+const EMPTY_SCOPES_RECORD: Record<ListenerErrorKey, string> = {
+  videos: '',
+  wallet: '',
+  group: '',
+  freeSessions: '',
+  receipts: '',
+  groupSessions: '',
+};
+
+function parseGroupDoc(id: string, rawData: Record<string, unknown>): StudentGroupDoc {
+  const rawSchedule = Array.isArray(rawData.schedule) ? rawData.schedule : [];
+  const schedule: GroupScheduleSlot[] = rawSchedule
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .map((slot) => ({
+      day: typeof slot.day === 'string' ? slot.day : '',
+      startTime: typeof slot.startTime === 'string' ? slot.startTime : '',
+      endTime: typeof slot.endTime === 'string' ? slot.endTime : '',
+    }));
+
+  return {
+    id,
+    name: typeof rawData.name === 'string' ? rawData.name : '',
+    level: typeof rawData.level === 'string' ? rawData.level : '',
+    teacherId: typeof rawData.teacherId === 'string' ? rawData.teacherId : undefined,
+    description: typeof rawData.description === 'string' ? rawData.description : undefined,
+    whatsappLink: typeof rawData.whatsappLink === 'string' ? rawData.whatsappLink : undefined,
+    meetLink: typeof rawData.meetLink === 'string' ? rawData.meetLink : undefined,
+    schedule,
+    isActive: typeof rawData.isActive === 'boolean' ? rawData.isActive : undefined,
+  };
+}
+
+function isScopedCallbackValid(
+  disposed: boolean,
+  targetUid: string,
+  targetScope: string,
+  activeScopes: ActiveScopes,
+  scopeKey: ListenerErrorKey
+): boolean {
+  if (disposed || !targetUid || !targetScope) return false;
+  if (activeScopes.uid !== targetUid) return false;
+  if (activeScopes[scopeKey] !== targetScope) return false;
+  if (auth.currentUser?.uid !== targetUid) return false;
+  return true;
+}
+
 export default function StudentOverview({ activeTab, userData, user }: Props) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [recentVideos, setRecentVideos] = useState<any[]>([]);
-  const [groupInfo, setGroupInfo] = useState<any>(null);
-  const [loading, setLoading] = useState(false);
-  const [uploadingReceipt, setUploadingReceipt] = useState(false);
-  const [receiptFile, setReceiptFile] = useState<string>('');
-  const [walletData, setWalletData] = useState<any>(null);
-  const [myReceipts, setMyReceipts] = useState<any[]>([]);
-  const [sessions, setSessions] = useState<any[]>([]);
-  const [selectedPlanForSub, setSelectedPlanForSub] = useState<any>(null);
-  const [selectedMethod, setSelectedMethod] = useState<string>('');
+  const [lockedPromptItem, setLockedPromptItem] = useState<any | null>(null);
+  const currentUid = user?.uid || '';
+  const currentLevel = userData?.level ? String(userData.level) : '';
+  const currentGroup = userData?.group ? String(userData.group) : '';
+  const currentSubscriptionStatus = userData?.subscriptionStatus ? String(userData.subscriptionStatus) : '';
+
+  const [videosState, setVideosState] = useState<ScopedData<any[]>>({
+    uid: currentUid,
+    scope: '',
+    data: [],
+  });
+  const [videosLoadingState, setVideosLoadingState] = useState<ScopedVideosLoading>({
+    uid: currentUid,
+    scope: '',
+    loading: false,
+  });
+  const [groupState, setGroupState] = useState<ScopedData<StudentGroupDoc | null>>({
+    uid: currentUid,
+    scope: '',
+    data: null,
+  });
+  const [walletState, setWalletState] = useState<ScopedData<any>>({
+    uid: currentUid,
+    scope: '',
+    data: null,
+  });
+  const [receiptsState, setReceiptsState] = useState<ScopedData<any[]>>({
+    uid: currentUid,
+    scope: '',
+    data: [],
+  });
+  const [freeSessionsState, setFreeSessionsState] = useState<ScopedData<any[]>>({
+    uid: currentUid,
+    scope: '',
+    data: [],
+  });
+  const [groupSessionsState, setGroupSessionsState] = useState<ScopedData<any[]>>({
+    uid: currentUid,
+    scope: '',
+    data: [],
+  });
+
+  const [uploadingState, setUploadingState] = useState<ScopedUploadingState>({
+    uid: currentUid,
+    uploading: false,
+  });
+  const [draftState, setDraftState] = useState<ScopedReceiptDraft>({
+    uid: currentUid,
+    receiptFile: '',
+    selectedPlanForSub: null,
+    selectedMethod: '',
+  });
   const [scheduleSubTab, setScheduleSubTab] = useState<'sessions' | 'weekly'>('sessions');
 
+  const [listenerErrorsState, setListenerErrorsState] = useState<ScopedListenerErrors>({
+    uid: currentUid,
+    scopes: { ...EMPTY_SCOPES_RECORD },
+    errors: {},
+  });
+  const [retryCounts, setRetryCounts] = useState<Record<ListenerErrorKey, number>>({
+    videos: 0,
+    wallet: 0,
+    group: 0,
+    freeSessions: 0,
+    receipts: 0,
+    groupSessions: 0,
+  });
+
   const hasAugustReviewAccess = (() => {
-    if (!userData || (userData.planId !== 'august_review' && userData.plan !== 'august_review')) return false;
+    if (!userData || userData.subscriptionStatus !== 'active') return false;
+    if (userData.planId !== 'august_review' && userData.plan !== 'august_review') return false;
     const now = new Date();
     const year = now.getFullYear();
     const start = new Date(year, 4, 20); // 20 May (month 4 is May)
@@ -71,20 +250,346 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
     return now >= start && now <= end;
   })();
 
-  const { rules } = useContentAccess(userData);
-  
-  const hasStudentFreeAccess = (() => {
-    if (!userData) return false;
-    const userId = userData.uid || userData.id || user?.uid || '';
-    if (!userId) return false;
-    const now = new Date();
-    return rules.some(rule => 
-      rule.type === 'user_free' &&
-      rule.userIds?.includes(userId) &&
-      rule.isActive &&
-      (now >= new Date(rule.startDate) && now <= new Date(rule.endDate))
-    );
-  })();
+  const { hasEntitlementGrant, hasAccess, loading: accessLoading } = useContentAccess(userData);
+  const hasStudentFreeAccess = hasEntitlementGrant(
+    currentLevel || undefined
+  );
+
+  const isFirestoreSubscribed = currentSubscriptionStatus === 'active';
+  const hasLevelEntitlement = currentLevel ? hasEntitlementGrant(currentLevel) : false;
+  const isVideosSubscribed = isFirestoreSubscribed || hasLevelEntitlement;
+
+  const videosScope =
+    currentUid && currentLevel
+      ? `videos:${currentUid}:${currentLevel}:${isVideosSubscribed ? 'sub' : 'free'}`
+      : '';
+  const walletScope = currentUid ? `wallet:${currentUid}` : '';
+  const groupScope =
+    currentUid && currentLevel && isFirestoreSubscribed && currentGroup
+      ? `group:${currentUid}:${currentLevel}:${currentGroup}`
+      : '';
+  const freeSessionsScope =
+    currentUid && currentLevel
+      ? `freeSessions:${currentUid}:${currentLevel}`
+      : '';
+  const receiptsScope = currentUid ? `receipts:${currentUid}` : '';
+  const groupSessionsMode = hasLevelEntitlement
+    ? 'entitled'
+    : isFirestoreSubscribed && currentGroup
+      ? 'sub'
+      : '';
+  const groupSessionsScope =
+    currentUid && currentLevel && groupSessionsMode
+      ? `groupSessions:${currentUid}:${currentLevel}:${groupSessionsMode}:${currentGroup}`
+      : '';
+
+  const activeScopes: ActiveScopes = useMemo(
+    () => ({
+      uid: currentUid,
+      videos: videosScope,
+      wallet: walletScope,
+      group: groupScope,
+      freeSessions: freeSessionsScope,
+      receipts: receiptsScope,
+      groupSessions: groupSessionsScope,
+    }),
+    [
+      currentUid,
+      videosScope,
+      walletScope,
+      groupScope,
+      freeSessionsScope,
+      receiptsScope,
+      groupSessionsScope,
+    ]
+  );
+
+  const committedScopesRef = useRef<ActiveScopes>(activeScopes);
+  const activeScopesRef = useRef<ActiveScopes>(activeScopes);
+  const activeUidRef = useRef<string>(currentUid);
+  const prevUidRef = useRef<string>(currentUid);
+  const isUnmountedRef = useRef<boolean>(false);
+
+  useLayoutEffect(() => {
+    committedScopesRef.current = activeScopes;
+    activeScopesRef.current = activeScopes;
+    activeUidRef.current = currentUid;
+    if (prevUidRef.current !== currentUid) {
+      prevUidRef.current = currentUid;
+      setUploadingState({ uid: currentUid, uploading: false });
+      setDraftState({
+        uid: currentUid,
+        receiptFile: '',
+        selectedPlanForSub: null,
+        selectedMethod: '',
+      });
+    }
+  }, [activeScopes, currentUid]);
+
+  useEffect(() => {
+    isUnmountedRef.current = false;
+    activeScopesRef.current = committedScopesRef.current;
+    activeUidRef.current = committedScopesRef.current.uid;
+    return () => {
+      isUnmountedRef.current = true;
+      activeUidRef.current = '';
+      activeScopesRef.current = {
+        uid: '',
+        ...EMPTY_SCOPES_RECORD,
+      };
+    };
+  }, []);
+
+  const clearListenerError = useCallback(
+    (key: ListenerErrorKey, targetUid: string, targetScope: string) => {
+      if (
+        isUnmountedRef.current ||
+        activeScopesRef.current.uid !== targetUid ||
+        activeScopesRef.current[key] !== targetScope
+      ) {
+        return;
+      }
+      setListenerErrorsState((prev) => {
+        if (
+          isUnmountedRef.current ||
+          activeScopesRef.current.uid !== targetUid ||
+          activeScopesRef.current[key] !== targetScope
+        ) {
+          return prev;
+        }
+        if (prev.uid !== targetUid) {
+          return {
+            uid: targetUid,
+            scopes: {
+              ...EMPTY_SCOPES_RECORD,
+              [key]: targetScope,
+            },
+            errors: {},
+          };
+        }
+        const hasError = Boolean(prev.errors[key]);
+        if (!hasError && prev.scopes[key] === targetScope) {
+          return prev;
+        }
+        const nextErrors = { ...prev.errors };
+        delete nextErrors[key];
+        return {
+          uid: targetUid,
+          scopes: {
+            ...prev.scopes,
+            [key]: targetScope,
+          },
+          errors: nextErrors,
+        };
+      });
+    },
+    []
+  );
+
+  const setListenerError = useCallback(
+    (
+      key: ListenerErrorKey,
+      targetUid: string,
+      targetScope: string,
+      info: FirestoreClassifiedError
+    ) => {
+      if (
+        isUnmountedRef.current ||
+        !targetUid ||
+        !targetScope ||
+        activeScopesRef.current.uid !== targetUid ||
+        activeScopesRef.current[key] !== targetScope ||
+        auth.currentUser?.uid !== targetUid
+      ) {
+        return;
+      }
+      setListenerErrorsState((prev) => {
+        if (
+          isUnmountedRef.current ||
+          !targetUid ||
+          !targetScope ||
+          activeScopesRef.current.uid !== targetUid ||
+          activeScopesRef.current[key] !== targetScope ||
+          auth.currentUser?.uid !== targetUid
+        ) {
+          return prev;
+        }
+        if (prev.uid !== targetUid) {
+          return {
+            uid: targetUid,
+            scopes: {
+              ...EMPTY_SCOPES_RECORD,
+              [key]: targetScope,
+            },
+            errors: { [key]: info },
+          };
+        }
+        return {
+          uid: targetUid,
+          scopes: {
+            ...prev.scopes,
+            [key]: targetScope,
+          },
+          errors: {
+            ...prev.errors,
+            [key]: info,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const retryListener = useCallback(
+    (key: ListenerErrorKey) => {
+      const targetUid = activeScopesRef.current.uid;
+      const targetScope = activeScopesRef.current[key];
+      if (!targetUid || !targetScope) return;
+      clearListenerError(key, targetUid, targetScope);
+      setRetryCounts((prev) => ({
+        ...prev,
+        [key]: prev[key] + 1,
+      }));
+    },
+    [clearListenerError]
+  );
+
+  const activeListenerErrors: Partial<Record<ListenerErrorKey, FirestoreClassifiedError>> = {
+    videos:
+      videosScope &&
+      listenerErrorsState.uid === currentUid &&
+      listenerErrorsState.scopes.videos === videosScope
+        ? listenerErrorsState.errors.videos
+        : undefined,
+    wallet:
+      walletScope &&
+      listenerErrorsState.uid === currentUid &&
+      listenerErrorsState.scopes.wallet === walletScope
+        ? listenerErrorsState.errors.wallet
+        : undefined,
+    group:
+      groupScope &&
+      listenerErrorsState.uid === currentUid &&
+      listenerErrorsState.scopes.group === groupScope
+        ? listenerErrorsState.errors.group
+        : undefined,
+    freeSessions:
+      freeSessionsScope &&
+      listenerErrorsState.uid === currentUid &&
+      listenerErrorsState.scopes.freeSessions === freeSessionsScope
+        ? listenerErrorsState.errors.freeSessions
+        : undefined,
+    receipts:
+      receiptsScope &&
+      listenerErrorsState.uid === currentUid &&
+      listenerErrorsState.scopes.receipts === receiptsScope
+        ? listenerErrorsState.errors.receipts
+        : undefined,
+    groupSessions:
+      groupSessionsScope &&
+      listenerErrorsState.uid === currentUid &&
+      listenerErrorsState.scopes.groupSessions === groupSessionsScope
+        ? listenerErrorsState.errors.groupSessions
+        : undefined,
+  };
+
+  // Render #1 strict isolation: never expose previous UID or previous scope data
+  const recentVideos =
+    videosScope && videosState.uid === currentUid && videosState.scope === videosScope
+      ? videosState.data
+      : [];
+  const loading =
+    Boolean(videosScope) &&
+    !activeListenerErrors.videos &&
+    (videosLoadingState.uid !== currentUid ||
+      videosLoadingState.scope !== videosScope ||
+      videosLoadingState.loading);
+  const groupInfo: StudentGroupDoc | null =
+    groupScope && groupState.uid === currentUid && groupState.scope === groupScope
+      ? groupState.data
+      : null;
+  const walletData =
+    walletScope && walletState.uid === currentUid && walletState.scope === walletScope
+      ? walletState.data
+      : null;
+  const myReceipts =
+    receiptsScope && receiptsState.uid === currentUid && receiptsState.scope === receiptsScope
+      ? receiptsState.data
+      : [];
+  const freeSessions =
+    freeSessionsScope &&
+    freeSessionsState.uid === currentUid &&
+    freeSessionsState.scope === freeSessionsScope
+      ? freeSessionsState.data
+      : [];
+  const groupSessions =
+    groupSessionsScope &&
+    groupSessionsState.uid === currentUid &&
+    groupSessionsState.scope === groupSessionsScope
+      ? groupSessionsState.data
+      : [];
+  const sessions = useMemo(() => {
+    const merged = new Map<string, any>();
+    for (const item of freeSessions) merged.set(item.id, item);
+    for (const item of groupSessions) merged.set(item.id, item);
+    return Array.from(merged.values());
+  }, [freeSessions, groupSessions]);
+
+  const uploadingReceipt = uploadingState.uid === currentUid ? uploadingState.uploading : false;
+  const receiptFile = draftState.uid === currentUid ? draftState.receiptFile : '';
+  const selectedPlanForSub = draftState.uid === currentUid ? draftState.selectedPlanForSub : null;
+  const selectedMethod = draftState.uid === currentUid ? draftState.selectedMethod : '';
+
+  const setReceiptFile = useCallback(
+    (value: string) => {
+      if (!currentUid) return;
+      setDraftState((prev) =>
+        prev.uid === currentUid
+          ? { ...prev, receiptFile: value }
+          : {
+              uid: currentUid,
+              receiptFile: value,
+              selectedPlanForSub: null,
+              selectedMethod: '',
+            }
+      );
+    },
+    [currentUid]
+  );
+
+  const setSelectedPlanForSub = useCallback(
+    (plan: any) => {
+      if (!currentUid) return;
+      setDraftState((prev) =>
+        prev.uid === currentUid
+          ? { ...prev, selectedPlanForSub: plan }
+          : {
+              uid: currentUid,
+              receiptFile: '',
+              selectedPlanForSub: plan,
+              selectedMethod: '',
+            }
+      );
+    },
+    [currentUid]
+  );
+
+  const setSelectedMethod = useCallback(
+    (method: string) => {
+      if (!currentUid) return;
+      setDraftState((prev) =>
+        prev.uid === currentUid
+          ? { ...prev, selectedMethod: method }
+          : {
+              uid: currentUid,
+              receiptFile: '',
+              selectedPlanForSub: null,
+              selectedMethod: method,
+            }
+      );
+    },
+    [currentUid]
+  );
 
   const formatDate = (date: any, includeTime: boolean = true) => {
     if (!date) return '---';
@@ -107,182 +612,664 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
   };
 
   useEffect(() => {
+    if (!currentUid) return;
     const planId = searchParams.get('planId');
     if (planId) {
       const plan = SUBSCRIPTION_PLANS.find(p => p.id === planId);
-      if (plan) setSelectedPlanForSub(plan);
+      if (plan) {
+        setDraftState((prev) =>
+          prev.uid === currentUid
+            ? { ...prev, selectedPlanForSub: plan }
+            : {
+                uid: currentUid,
+                receiptFile: '',
+                selectedPlanForSub: plan,
+                selectedMethod: '',
+              }
+        );
+      }
     }
-  }, [searchParams]);
+  }, [searchParams, currentUid]);
 
   const handleUploadReceipt = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!receiptFile || !selectedPlanForSub) {
+    const targetUid = currentUid;
+    if (!targetUid || auth.currentUser?.uid !== targetUid) return;
+
+    const targetReceiptFile = receiptFile;
+    const targetPlan = selectedPlanForSub;
+    const targetMethod = selectedMethod;
+    const targetUserName = userData?.displayName || 'مستخدم';
+    const targetUserEmail = user.email;
+    const targetLevel = userData?.level || 'غير محدد';
+
+    if (!targetReceiptFile || !targetPlan) {
       alert('يرجى اختيار العرض ورفع صورة الوصل');
       return;
     }
 
-    setUploadingReceipt(true);
+    setUploadingState({ uid: targetUid, uploading: true });
     try {
       await addDoc(collection(db, 'receipts'), {
-        userId: user.uid,
-        userName: userData.displayName || 'مستخدم',
-        userEmail: user.email,
-        receiptURL: receiptFile,
-        planName: selectedPlanForSub.name,
-        planId: selectedPlanForSub.id,
-        price: selectedPlanForSub.price,
-        paymentMethod: selectedMethod,
+        userId: targetUid,
+        userName: targetUserName,
+        userEmail: targetUserEmail,
+        receiptURL: targetReceiptFile,
+        planName: targetPlan.name,
+        planId: targetPlan.id,
+        price: targetPlan.price,
+        paymentMethod: targetMethod,
         status: 'pending',
-        level: userData.level || 'غير محدد',
+        level: targetLevel,
         createdAt: serverTimestamp()
       });
-      
+
+      if (
+        isUnmountedRef.current ||
+        activeUidRef.current !== targetUid ||
+        auth.currentUser?.uid !== targetUid
+      ) {
+        return;
+      }
+
       toast.success('تم إرسال الوصل بنجاح! سيتم تفعيل حسابك بعد المراجعة.');
-      setReceiptFile('');
-      setSelectedPlanForSub(null);
-      setSelectedMethod('');
+      setDraftState((prev) =>
+        prev.uid === targetUid
+          ? {
+              uid: targetUid,
+              receiptFile: '',
+              selectedPlanForSub: null,
+              selectedMethod: '',
+            }
+          : prev
+      );
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'receipts');
+      if (
+        isUnmountedRef.current ||
+        activeUidRef.current !== targetUid ||
+        auth.currentUser?.uid !== targetUid
+      ) {
+        return;
+      }
+      const classified = classifyFirestoreError(err, OperationType.CREATE, 'receipts');
+      console.error('Firestore Write Error:', JSON.stringify(classified));
+      toast.error(
+        classified.category === 'permission-denied'
+          ? 'تعذّر إرسال الوصل لعدم توفر صلاحية الوصول حالياً.'
+          : classified.category === 'unavailable'
+            ? 'تعذّر الاتصال بقاعدة البيانات حالياً. يرجى التحقق من الإنترنت ثم المحاولة مجدداً.'
+            : 'حدث خطأ أثناء إرسال الوصل. يرجى المحاولة مرة أخرى.'
+      );
     } finally {
-      setUploadingReceipt(false);
+      if (!isUnmountedRef.current) {
+        setUploadingState((prev) =>
+          activeUidRef.current === targetUid && prev.uid === targetUid
+            ? { uid: targetUid, uploading: false }
+            : prev
+        );
+      }
     }
   };
 
   const handleFileUploadReceipt = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    const targetUid = currentUid;
+    if (!file || !targetUid || auth.currentUser?.uid !== targetUid) return;
 
-    setUploadingReceipt(true);
-    
-    const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || 'dv5xhvkr3';
-    const uploadPreset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || 'masartamayoz-content';
-
-    if (!cloudName || !uploadPreset) {
-      toast.error('إعدادات Cloudinary غير مكتملة.');
-      setUploadingReceipt(false);
+    if (!file.type.startsWith('image/')) {
+      toast.error('يرجى اختيار صورة صالحة لوصل الدفع');
+      inputEl.value = '';
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toast.error('حجم الصورة كبير جداً (الحد الأقصى 10 ميغابايت)');
+      inputEl.value = '';
       return;
     }
 
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('upload_preset', uploadPreset);
-
+    setUploadingState({ uid: targetUid, uploading: true });
     try {
-      const response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, {
-        method: 'POST',
-        body: formData
-      });
-      const data = await response.json();
-      if (data.secure_url) {
-        setReceiptFile(data.secure_url);
-        toast.success('تم رفع الصورة بنجاح');
-      } else {
-        throw new Error(data.error?.message || 'Upload failed');
+      const secureUrl = await uploadReceiptImage(file);
+      if (
+        isUnmountedRef.current ||
+        activeUidRef.current !== targetUid ||
+        auth.currentUser?.uid !== targetUid
+      ) {
+        return;
       }
-    } catch (err) {
-      toast.error('فشل رفع الملف. تأكد من حجم الملف ونوعه.');
-      console.error(err);
+      setDraftState((prev) =>
+        prev.uid === targetUid
+          ? { ...prev, receiptFile: secureUrl }
+          : prev
+      );
+      toast.success('تم رفع الصورة بنجاح');
+    } catch (err: any) {
+      if (
+        !isUnmountedRef.current &&
+        activeUidRef.current === targetUid &&
+        auth.currentUser?.uid === targetUid
+      ) {
+        toast.error(err?.message || 'فشل رفع الملف. تأكد من حجم الملف ونوعه.');
+        console.warn('Receipt upload warning:', err);
+      }
     } finally {
-      setUploadingReceipt(false);
+      inputEl.value = '';
+      if (!isUnmountedRef.current) {
+        setUploadingState((prev) =>
+          prev.uid === targetUid ? { uid: targetUid, uploading: false } : prev
+        );
+      }
     }
   };
 
+  // Effect 1: Videos (Recent Lessons)
   useEffect(() => {
-    if (!user?.uid || !userData?.level) return;
+    const targetUid = currentUid;
+    const targetScope = videosScope;
+    const targetLevel = currentLevel;
+    const targetSubscribed = isVideosSubscribed;
 
-    setLoading(true);
-    
-    const hasAugustReviewAccess = (() => {
-      if (!userData || (userData.planId !== 'august_review' && userData.plan !== 'august_review')) return false;
-      const now = new Date();
-      const year = now.getFullYear();
-      const start = new Date(year, 4, 20); // 20 May (month 4 is May)
-      const end = new Date(year, 7, 31, 23, 59, 59); // 31 August (month 7 is August)
-      return now >= start && now <= end;
-    })();
+    if (!targetUid || !targetScope || !targetLevel) {
+      clearListenerError('videos', targetUid, '');
+      setVideosState({ uid: targetUid, scope: '', data: [] });
+      setVideosLoadingState({ uid: targetUid, scope: '', loading: false });
+      return;
+    }
 
-    const isSubscribed = userData.subscriptionStatus === 'active' || hasAugustReviewAccess;
+    if (accessLoading) {
+      clearListenerError('videos', targetUid, targetScope);
+      setVideosLoadingState({ uid: targetUid, scope: targetScope, loading: true });
+      return;
+    }
 
-    // 1. Snapshot for videos (Recent Lessons) - Only if subscribed or for free videos
-    // Actually the current query doesn't filter by isFree, so it will fail if not subscribed.
-    let unsubVideos = () => {};
-    if (isSubscribed) {
+    let disposed = false;
+    clearListenerError('videos', targetUid, targetScope);
+    setVideosLoadingState({ uid: targetUid, scope: targetScope, loading: true });
+
+    if (targetSubscribed) {
       const vQuery = query(
-        collection(db, 'videos'), 
-        where('level', '==', String(userData.level)),
+        collection(db, 'videos'),
+        where('level', '==', targetLevel),
         limit(20)
       );
-      unsubVideos = onSnapshot(vQuery, (snap) => {
-        const docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        docs.sort((a: any, b: any) => {
-          const timeA = a.createdAt?.toMillis?.() || a.createdAt || 0;
-          const timeB = b.createdAt?.toMillis?.() || b.createdAt || 0;
-          return timeB - timeA;
-        });
-        setRecentVideos(docs.slice(0, 4));
-        setLoading(false);
-      }, (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'videos');
-        setLoading(false);
-      });
-    } else {
-      // Fetch only free videos if not subscribed? 
-      // For now just keep it empty to avoid permission errors
-      setLoading(false);
-    }
 
-    // 2. Snapshot for wallet info
-    const unsubWallet = onSnapshot(doc(db, 'wallets', user.uid), (docSnap) => {
-      if (docSnap.exists()) {
-        setWalletData(docSnap.data());
-      }
-    }, (err) => handleFirestoreError(err, OperationType.GET, `wallets/${user.uid}`));
-
-    // 3. Snapshot for my receipts
-    const rQuery = query(collection(db, 'receipts'), where('userId', '==', user.uid));
-    const unsubReceipts = onSnapshot(rQuery, (snap) => {
-      const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      setMyReceipts(list.sort((a: any, b: any) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0)));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'receipts'));
-
-    // 4. Snapshot for group and sessions (if assigned and subscribed)
-    let unsubSessions: () => void = () => {};
-    let unsubGroup: () => void = () => {};
-
-    if (userData.level) {
-      const sQuery = query(
-        collection(db, 'teacherSessions'),
-        where('level', '==', String(userData.level)),
-        where('status', 'in', ['scheduled', 'completed'])
-      );
-      unsubSessions = onSnapshot(sQuery, (sSnap) => {
-        const allSessions = sSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-        const filtered = allSessions.filter((s: any) => {
-          if (s.isFree) return true;
-          return isSubscribed && userData.group && s.groupName === userData.group;
-        });
-        setSessions(filtered);
-      }, (err) => handleFirestoreError(err, OperationType.LIST, 'teacherSessions'));
-    }
-
-    if (userData.group) {
-      const gQuery = query(collection(db, 'groups'), where('name', '==', userData.group));
-      unsubGroup = onSnapshot(gQuery, (snap) => {
-        if (!snap.empty) {
-          const gInfo = { id: snap.docs[0].id, ...snap.docs[0].data() };
-          setGroupInfo(gInfo);
+      const unsubVideos = onSnapshot(
+        vQuery,
+        (snap) => {
+          if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'videos')) {
+            return;
+          }
+          const docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          docs.sort((a: any, b: any) => {
+            const timeA = a.createdAt?.toMillis?.() || a.createdAt || 0;
+            const timeB = b.createdAt?.toMillis?.() || b.createdAt || 0;
+            return timeB - timeA;
+          });
+          setVideosState((prev) => {
+            if (
+              disposed ||
+              activeScopesRef.current.uid !== targetUid ||
+              activeScopesRef.current.videos !== targetScope
+            ) {
+              return prev;
+            }
+            return {
+              uid: targetUid,
+              scope: targetScope,
+              data: docs.slice(0, 4),
+            };
+          });
+          setVideosLoadingState((prev) => {
+            if (
+              disposed ||
+              activeScopesRef.current.uid !== targetUid ||
+              activeScopesRef.current.videos !== targetScope
+            ) {
+              return prev;
+            }
+            return { uid: targetUid, scope: targetScope, loading: false };
+          });
+          clearListenerError('videos', targetUid, targetScope);
+        },
+        (err) => {
+          if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'videos')) {
+            return;
+          }
+          const classified = reportFirestoreListenerError(err, OperationType.LIST, 'videos');
+          setListenerError('videos', targetUid, targetScope, classified);
+          setVideosLoadingState((prev) => {
+            if (
+              disposed ||
+              activeScopesRef.current.uid !== targetUid ||
+              activeScopesRef.current.videos !== targetScope
+            ) {
+              return prev;
+            }
+            return { uid: targetUid, scope: targetScope, loading: false };
+          });
         }
-      }, (err) => handleFirestoreError(err, OperationType.LIST, 'groups'));
+      );
+
+      return () => {
+        disposed = true;
+        unsubVideos();
+      };
     }
+
+    let catalogDocs: Array<Record<string, any>> = [];
+    let freeDocs: Array<Record<string, any>> = [];
+    let catalogSettled = false;
+    let freeSettled = false;
+
+    const commitMergedVideos = () => {
+      if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'videos')) {
+        return;
+      }
+      const merged = mergeCatalogWithFreeVideos(catalogDocs, freeDocs);
+      merged.sort((a: any, b: any) => {
+        const timeA = a.createdAt?.toMillis?.() || a.createdAt || 0;
+        const timeB = b.createdAt?.toMillis?.() || b.createdAt || 0;
+        return timeB - timeA;
+      });
+      setVideosState((prev) => {
+        if (
+          disposed ||
+          activeScopesRef.current.uid !== targetUid ||
+          activeScopesRef.current.videos !== targetScope
+        ) {
+          return prev;
+        }
+        return {
+          uid: targetUid,
+          scope: targetScope,
+          data: merged.slice(0, 4),
+        };
+      });
+      if (catalogSettled || freeSettled) {
+        setVideosLoadingState((prev) => {
+          if (
+            disposed ||
+            activeScopesRef.current.uid !== targetUid ||
+            activeScopesRef.current.videos !== targetScope
+          ) {
+            return prev;
+          }
+          return { uid: targetUid, scope: targetScope, loading: false };
+        });
+      }
+    };
+
+    const unsubCatalog = onSnapshot(
+      query(collection(db, 'videoCatalog'), where('level', '==', targetLevel), limit(20)),
+      (snap) => {
+        catalogDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        catalogSettled = true;
+        commitMergedVideos();
+      },
+      (err) => {
+        console.warn('videoCatalog listener fallback warning:', err);
+        catalogSettled = true;
+        commitMergedVideos();
+      }
+    );
+
+    const unsubFreeVideos = onSnapshot(
+      query(
+        collection(db, 'videos'),
+        where('level', '==', targetLevel),
+        where('isFree', '==', true),
+        limit(20)
+      ),
+      (snap) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'videos')) {
+          return;
+        }
+        freeDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        freeSettled = true;
+        commitMergedVideos();
+        clearListenerError('videos', targetUid, targetScope);
+      },
+      (err) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'videos')) {
+          return;
+        }
+        const classified = reportFirestoreListenerError(err, OperationType.LIST, 'videos');
+        setListenerError('videos', targetUid, targetScope, classified);
+        freeSettled = true;
+        setVideosLoadingState((prev) => {
+          if (
+            disposed ||
+            activeScopesRef.current.uid !== targetUid ||
+            activeScopesRef.current.videos !== targetScope
+          ) {
+            return prev;
+          }
+          return { uid: targetUid, scope: targetScope, loading: false };
+        });
+      }
+    );
 
     return () => {
-      unsubVideos();
-      unsubWallet();
-      unsubReceipts();
-      unsubGroup();
-      unsubSessions();
+      disposed = true;
+      unsubCatalog();
+      unsubFreeVideos();
     };
-  }, [user?.uid, userData?.level, userData?.group]);
+  }, [currentUid, currentLevel, isVideosSubscribed, videosScope, accessLoading, retryCounts.videos, clearListenerError, setListenerError]);
+
+  // Effect 2: Wallet
+  useEffect(() => {
+    const targetUid = currentUid;
+    const targetScope = walletScope;
+
+    if (!targetUid || !targetScope) {
+      clearListenerError('wallet', targetUid, '');
+      setWalletState({ uid: targetUid, scope: '', data: null });
+      return;
+    }
+
+    let disposed = false;
+    clearListenerError('wallet', targetUid, targetScope);
+
+    const unsubWallet = onSnapshot(
+      doc(db, 'wallets', targetUid),
+      (docSnap) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'wallet')) {
+          return;
+        }
+        const nextWallet = docSnap.exists() ? docSnap.data() : null;
+        setWalletState((prev) => {
+          if (
+            disposed ||
+            activeScopesRef.current.uid !== targetUid ||
+            activeScopesRef.current.wallet !== targetScope
+          ) {
+            return prev;
+          }
+          return {
+            uid: targetUid,
+            scope: targetScope,
+            data: nextWallet,
+          };
+        });
+        clearListenerError('wallet', targetUid, targetScope);
+      },
+      (err) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'wallet')) {
+          return;
+        }
+        const classified = reportFirestoreListenerError(err, OperationType.GET, `wallets/${targetUid}`);
+        setListenerError('wallet', targetUid, targetScope, classified);
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsubWallet();
+    };
+  }, [currentUid, walletScope, retryCounts.wallet, clearListenerError, setListenerError]);
+
+  // Effect 3: Student Group (narrowed by name + level)
+  useEffect(() => {
+    const targetUid = currentUid;
+    const targetScope = groupScope;
+    const targetLevel = currentLevel;
+    const targetGroup = currentGroup;
+    const targetSubscribed = isFirestoreSubscribed;
+
+    if (!targetUid || !targetScope || !targetLevel || !targetSubscribed || !targetGroup) {
+      clearListenerError('group', targetUid, '');
+      setGroupState({ uid: targetUid, scope: '', data: null });
+      return;
+    }
+
+    let disposed = false;
+    clearListenerError('group', targetUid, targetScope);
+
+    const gQuery = query(
+      collection(db, 'groups'),
+      where('name', '==', targetGroup),
+      where('level', '==', targetLevel)
+    );
+
+    const unsubGroup = onSnapshot(
+      gQuery,
+      (snap) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'group')) {
+          return;
+        }
+        const docSnap = snap.docs[0];
+        const nextGroup = docSnap
+          ? parseGroupDoc(docSnap.id, docSnap.data() as Record<string, unknown>)
+          : null;
+        setGroupState((prev) => {
+          if (
+            disposed ||
+            activeScopesRef.current.uid !== targetUid ||
+            activeScopesRef.current.group !== targetScope
+          ) {
+            return prev;
+          }
+          return {
+            uid: targetUid,
+            scope: targetScope,
+            data: nextGroup,
+          };
+        });
+        clearListenerError('group', targetUid, targetScope);
+      },
+      (err) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'group')) {
+          return;
+        }
+        const classified = reportFirestoreListenerError(err, OperationType.LIST, 'groups');
+        setListenerError('group', targetUid, targetScope, classified);
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsubGroup();
+    };
+  }, [currentUid, currentLevel, currentGroup, isFirestoreSubscribed, groupScope, retryCounts.group, clearListenerError, setListenerError]);
+
+  // Effect 4: Free Sessions
+  useEffect(() => {
+    const targetUid = currentUid;
+    const targetScope = freeSessionsScope;
+    const targetLevel = currentLevel;
+
+    if (!targetUid || !targetScope || !targetLevel) {
+      clearListenerError('freeSessions', targetUid, '');
+      setFreeSessionsState({ uid: targetUid, scope: '', data: [] });
+      return;
+    }
+
+    let disposed = false;
+    clearListenerError('freeSessions', targetUid, targetScope);
+
+    const freeSessionsQuery = query(
+      collection(db, 'teacherSessions'),
+      where('level', '==', targetLevel),
+      where('isFree', '==', true),
+      where('status', 'in', ['scheduled', 'completed'])
+    );
+
+    const unsubFreeSessions = onSnapshot(
+      freeSessionsQuery,
+      (sSnap) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'freeSessions')) {
+          return;
+        }
+        const list = sSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setFreeSessionsState((prev) => {
+          if (
+            disposed ||
+            activeScopesRef.current.uid !== targetUid ||
+            activeScopesRef.current.freeSessions !== targetScope
+          ) {
+            return prev;
+          }
+          return {
+            uid: targetUid,
+            scope: targetScope,
+            data: list,
+          };
+        });
+        clearListenerError('freeSessions', targetUid, targetScope);
+      },
+      (err) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'freeSessions')) {
+          return;
+        }
+        const classified = reportFirestoreListenerError(err, OperationType.LIST, 'teacherSessions');
+        setListenerError('freeSessions', targetUid, targetScope, classified);
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsubFreeSessions();
+    };
+  }, [currentUid, currentLevel, freeSessionsScope, retryCounts.freeSessions, clearListenerError, setListenerError]);
+
+  // Effect 5: My Receipts
+  useEffect(() => {
+    const targetUid = currentUid;
+    const targetScope = receiptsScope;
+
+    if (!targetUid || !targetScope) {
+      clearListenerError('receipts', targetUid, '');
+      setReceiptsState({ uid: targetUid, scope: '', data: [] });
+      return;
+    }
+
+    let disposed = false;
+    clearListenerError('receipts', targetUid, targetScope);
+
+    const rQuery = query(collection(db, 'receipts'), where('userId', '==', targetUid));
+    const unsubReceipts = onSnapshot(
+      rQuery,
+      (snap) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'receipts')) {
+          return;
+        }
+        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        list.sort((a: any, b: any) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+        setReceiptsState((prev) => {
+          if (
+            disposed ||
+            activeScopesRef.current.uid !== targetUid ||
+            activeScopesRef.current.receipts !== targetScope
+          ) {
+            return prev;
+          }
+          return {
+            uid: targetUid,
+            scope: targetScope,
+            data: list,
+          };
+        });
+        clearListenerError('receipts', targetUid, targetScope);
+      },
+      (err) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'receipts')) {
+          return;
+        }
+        const classified = reportFirestoreListenerError(err, OperationType.LIST, 'receipts');
+        setListenerError('receipts', targetUid, targetScope, classified);
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsubReceipts();
+    };
+  }, [currentUid, receiptsScope, retryCounts.receipts, clearListenerError, setListenerError]);
+
+  // Effect 6: Group / Entitled Sessions
+  useEffect(() => {
+    const targetUid = currentUid;
+    const targetScope = groupSessionsScope;
+    const targetLevel = currentLevel;
+    const targetGroup = currentGroup;
+    const targetHasEntitlement = hasLevelEntitlement;
+    const targetSubscribed = isFirestoreSubscribed;
+
+    if (accessLoading) {
+      return;
+    }
+
+    if (
+      !targetUid ||
+      !targetScope ||
+      !targetLevel ||
+      (!targetHasEntitlement && !(targetSubscribed && targetGroup))
+    ) {
+      clearListenerError('groupSessions', targetUid, '');
+      setGroupSessionsState({ uid: targetUid, scope: '', data: [] });
+      return;
+    }
+
+    let disposed = false;
+    clearListenerError('groupSessions', targetUid, targetScope);
+
+    const sQuery = targetHasEntitlement
+      ? query(
+          collection(db, 'teacherSessions'),
+          where('level', '==', targetLevel),
+          where('status', 'in', ['scheduled', 'completed'])
+        )
+      : query(
+          collection(db, 'teacherSessions'),
+          where('level', '==', targetLevel),
+          where('groupName', '==', String(userData.group)),
+          where('status', 'in', ['scheduled', 'completed'])
+        );
+
+    const unsubGroupSessions = onSnapshot(
+      sQuery,
+      (sSnap) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'groupSessions')) {
+          return;
+        }
+        const list: any[] = [];
+        for (const d of sSnap.docs) {
+          const s = { id: d.id, ...d.data() } as any;
+          if (!targetHasEntitlement || s.isFree || !s.groupName || (targetGroup && s.groupName === targetGroup)) {
+            list.push(s);
+          }
+        }
+        setGroupSessionsState((prev) => {
+          if (
+            disposed ||
+            activeScopesRef.current.uid !== targetUid ||
+            activeScopesRef.current.groupSessions !== targetScope
+          ) {
+            return prev;
+          }
+          return {
+            uid: targetUid,
+            scope: targetScope,
+            data: list,
+          };
+        });
+        clearListenerError('groupSessions', targetUid, targetScope);
+      },
+      (err) => {
+        if (!isScopedCallbackValid(disposed, targetUid, targetScope, activeScopesRef.current, 'groupSessions')) {
+          return;
+        }
+        const classified = reportFirestoreListenerError(err, OperationType.LIST, 'teacherSessions');
+        setListenerError('groupSessions', targetUid, targetScope, classified);
+      }
+    );
+
+    return () => {
+      disposed = true;
+      unsubGroupSessions();
+    };
+  }, [currentUid, currentLevel, currentGroup, hasLevelEntitlement, isFirestoreSubscribed, groupSessionsScope, accessLoading, retryCounts.groupSessions, clearListenerError, setListenerError]);
 
   // Removed loadOverviewData helper as it is replaced by onSnapshot hooks
 
@@ -379,93 +1366,44 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
               </Link>
             </div>
             
+            {activeListenerErrors.videos && (
+              <ListenerErrorAlert
+                title="تعذّر تحميل آخر الدروس المضافة"
+                error={activeListenerErrors.videos}
+                onRetry={() => retryListener('videos')}
+              />
+            )}
+
             {loading ? (
               <div className="py-20 text-center"><Loader2 className="mx-auto h-10 w-10 animate-spin text-gray-200" /></div>
             ) : recentVideos.length > 0 ? (
               <div className="grid gap-4 sm:grid-cols-2">
                 {recentVideos.map(v => {
-                  const ytId = extractYTId(v.videoUrls?.[0] || v.videoUrl);
-                  const isPdf = !ytId && (v.pdfText || v.pdfSolution);
-                  const isAccessible = v.isFree || userData?.subscriptionStatus === 'active' || hasAugustReviewAccess;
+                  const isAccessible = hasAccess(v.level || String(userData?.level || ''), v.isFree);
                   
                   return (
                     <div key={v.id} className="group overflow-hidden rounded-2xl border border-gray-100 bg-white p-2 transition-all hover:border-blue-light/30 hover:shadow-xl hover:shadow-blue-900/5 relative">
-                      <div className="relative aspect-video overflow-hidden rounded-xl bg-[#0A0D14]">
-                        {ytId ? (
-                          <img 
-                            src={`https://img.youtube.com/vi/${ytId}/mqdefault.jpg`} 
-                            className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-110 opacity-70 group-hover:opacity-100" 
-                            alt={v.title}
-                          />
-                        ) : (
-                          <div className={cn(
-                            "h-full w-full flex flex-col items-center justify-center gap-2 transition-all duration-500 group-hover:scale-110",
-                            isPdf ? "bg-gradient-to-br from-red-500/20 to-red-600/5" : "bg-gradient-to-br from-blue-brand/20 to-blue-dark/5"
-                          )}>
-                            {isPdf ? (
-                              <FileText size={32} className="text-red-500/40 group-hover:text-red-500 transition-colors" />
-                            ) : (
-                              <BookOpen size={32} className="text-blue-light/40 group-hover:text-blue-brand transition-colors" />
-                            )}
-                            <div className="text-[0.6rem] font-black uppercase tracking-widest text-white/20">
-                              {isPdf ? 'Document PDF' : 'Educational Content'}
-                            </div>
-                          </div>
-                        )}
-                        
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent opacity-60 transition-opacity group-hover:opacity-30" />
-                        
-                        {/* Status Badges */}
-                        <div className="absolute top-2 left-2 flex flex-col gap-2">
-                           {v.isFree ? (
-                             <span className="rounded-lg bg-emerald-500 px-2 py-0.5 text-[0.6rem] font-black text-white shadow-lg flex items-center gap-1">
-                                <Zap size={10} fill="white" /> مجاني
-                             </span>
-                           ) : (
-                             (userData?.subscriptionStatus !== 'active' && !hasAugustReviewAccess) && (
-                               <span className="rounded-lg bg-blue-dark/80 backdrop-blur-md px-2 py-0.5 text-[0.6rem] font-black text-gold-brand shadow-lg flex items-center gap-1 border border-white/10">
-                                  <Lock size={10} /> مدفوع
-                               </span>
-                             )
-                           )}
-                        </div>
-
-                        <div className={cn(
-                          "absolute bottom-2 right-2 rounded-md px-2 py-0.5 text-[0.65rem] font-bold text-white backdrop-blur-sm",
-                          v.type === 'lesson' ? 'bg-blue-dark/80' : 
-                          v.type === 'summer_review' ? 'bg-indigo-600/80' : 
-                          v.type === 'introductory_session' ? 'bg-purple-600/80' : 
-                          v.type === 'exercise' ? 'bg-emerald-600/80' : 
-                          'bg-amber-600/80'
-                        )}>
-                          {v.type === 'lesson' ? 'درس فيديو' : 
-                           v.type === 'summer_review' ? 'مراجعة صيفية' : 
-                           v.type === 'introductory_session' ? 'حصة تمهيدية' : 
-                           v.type === 'exercise' ? 'تمارين' : 
-                           v.type === 'assignment' ? 'فرض مراقبة' : 'فرض تأليفي'}
-                        </div>
-                        
-                        <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                           <div className={cn(
-                             "h-10 w-10 rounded-full flex items-center justify-center text-white shadow-xl scale-75 group-hover:scale-100 transition-transform",
-                             isAccessible ? (ytId ? "bg-blue-light" : "bg-gold-brand text-blue-dark") : "bg-black/60 backdrop-blur-md text-gold-brand border border-white/20"
-                           )}>
-                              {isAccessible ? (
-                                ytId ? <PlayCircle size={20} fill="white" /> : <Eye size={20} />
-                              ) : (
-                                <Lock size={20} />
-                              )}
-                           </div>
-                        </div>
-                      </div>
+                      <LessonMiniature
+                        item={v}
+                        isLocked={!isAccessible}
+                        variant="card"
+                        showTypeBadge={true}
+                      />
                       <div className="p-3 text-right">
                         <h4 className="truncate text-sm font-black text-blue-dark mb-0.5">{formatContentTitle(v)}</h4>
                         <div className="flex items-center justify-between">
                           <p className="text-[0.65rem] text-gray-400 font-bold">{v.chapter}</p>
                         </div>
                       </div>
-                      {isAccessible && (
+                      {isAccessible ? (
                         <Link to={`/courses?v=${v.id}`} className="absolute inset-0 z-10" />
+                      ) : (
+                        <button
+                          type="button"
+                          aria-label={`محتوى مقفل: ${formatContentTitle(v)}`}
+                          onClick={() => setLockedPromptItem(v)}
+                          className="absolute inset-0 z-10 cursor-pointer bg-transparent"
+                        />
                       )}
                     </div>
                   );
@@ -531,11 +1469,6 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
     );
   };
 
-  const extractYTId = (url: string) => {
-    const m = (url || '').match(/(?:v=|youtu\.be\/|embed\/)([a-zA-Z0-9_-]{11})/);
-    return m ? m[1] : null;
-  };
-
   const renderTabHeader = (title: string, icon: any, action?: { label: string, to: string }) => (
     <div className="mb-8 flex items-center justify-between">
       <div className="flex items-center gap-3">
@@ -552,7 +1485,7 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
     </div>
   );
 
-  // Switch between tabs
+  const renderActiveTabContent = () => {
   switch (activeTab) {
     case 'overview': return renderOverview();
     case 'courses': return (
@@ -651,16 +1584,40 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
                 </div>
               )}
 
+              {activeListenerErrors.freeSessions && (
+                <ListenerErrorAlert
+                  title="تعذّر تحميل الحصص المجانية"
+                  error={activeListenerErrors.freeSessions}
+                  onRetry={() => retryListener('freeSessions')}
+                />
+              )}
+
+              {activeListenerErrors.groupSessions && (
+                <ListenerErrorAlert
+                  title="تعذّر تحميل حصص المجموعة"
+                  error={activeListenerErrors.groupSessions}
+                  onRetry={() => retryListener('groupSessions')}
+                />
+              )}
+
+              {activeListenerErrors.group && (
+                <ListenerErrorAlert
+                  title="تعذّر تحميل بيانات المجموعة"
+                  error={activeListenerErrors.group}
+                  onRetry={() => retryListener('group')}
+                />
+              )}
+
               <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
                 {sessions.length > 0 ? (
-                  sessions
+                  [...sessions]
                     .sort((a, b) => {
                       const getTime = (d: any) => {
                         if (!d) return 0;
                         try {
-                          const date = new Date(d);
+                          const date = d.toDate ? d.toDate() : new Date(d);
                           return isNaN(date.getTime()) ? 0 : date.getTime();
-                        } catch (e) { return 0; }
+                        } catch { return 0; }
                       };
                       return getTime(b.dateTime) - getTime(a.dateTime);
                     })
@@ -715,17 +1672,44 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
                         return (
                           <button 
                             onClick={() => {
-                              import('@/src/lib/attendanceService').then(({ logAttendance }) => {
-                                logAttendance({
-                                  userId: user.uid,
-                                  userName: userData.displayName || 'تلميذ',
-                                  userType: 'student',
-                                  groupId: s.groupId || groupInfo?.id || 'free_session',
-                                  groupName: s.groupName || groupInfo?.name || 'حصة مجانية',
-                                  meetLink: s.meetLink,
-                                  sessionId: s.id
+                              const targetUid = currentUid;
+                              if (!targetUid || auth.currentUser?.uid !== targetUid) return;
+                              void import('@/src/lib/attendanceService')
+                                .then(({ logAttendance }) =>
+                                  logAttendance({
+                                    userId: targetUid,
+                                    userName: userData?.displayName || 'تلميذ',
+                                    userType: 'student',
+                                    groupId: s.groupId || groupInfo?.id || 'free_session',
+                                    groupName: s.groupName || groupInfo?.name || 'حصة مجانية',
+                                    meetLink: s.meetLink,
+                                    sessionId: s.id
+                                  })
+                                )
+                                .then((result) => {
+                                  if (
+                                    isUnmountedRef.current ||
+                                    activeUidRef.current !== targetUid ||
+                                    auth.currentUser?.uid !== targetUid
+                                  ) {
+                                    return;
+                                  }
+                                  if (!result.attendanceLogged) {
+                                    console.error('Attendance logging failed for session:', s.id);
+                                    toast.error('تعذّر تسجيل الحضور في النظام. تم فتح رابط الحصة إن أمكن.');
+                                  }
+                                })
+                                .catch((err) => {
+                                  if (
+                                    isUnmountedRef.current ||
+                                    activeUidRef.current !== targetUid ||
+                                    auth.currentUser?.uid !== targetUid
+                                  ) {
+                                    return;
+                                  }
+                                  console.error('Attendance action failed:', err);
+                                  toast.error('حدث خطأ أثناء تسجيل الحضور. يرجى المحاولة مرة أخرى.');
                                 });
-                              });
                             }}
                             className="w-full py-4 rounded-2xl bg-blue-brand text-white font-black text-sm shadow-xl shadow-blue-900/10 hover:bg-blue-dark hover:-translate-y-1 transition-all flex items-center justify-center gap-2"
                           >
@@ -781,9 +1765,17 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
                   </Link>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                  {groupInfo?.schedule && groupInfo.schedule.length > 0 ? (
-                    groupInfo.schedule.map((s: any, idx: number) => (
+                <>
+                  {activeListenerErrors.group && (
+                    <ListenerErrorAlert
+                      title="تعذّر تحميل الجدول الأسبوعي للمجموعة"
+                      error={activeListenerErrors.group}
+                      onRetry={() => retryListener('group')}
+                    />
+                  )}
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                    {groupInfo?.schedule && groupInfo.schedule.length > 0 ? (
+                      groupInfo.schedule.map((s: GroupScheduleSlot, idx: number) => (
                       <div key={idx} className="bg-white p-6 rounded-[32px] border border-gray-100 shadow-sm hover:shadow-md transition-all group text-right">
                         <div className="flex items-center justify-between mb-6">
                           <div className="px-5 py-2 rounded-xl bg-orange-50 text-orange-600 text-xs font-black">
@@ -821,7 +1813,8 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
                        <p className="text-xs mt-2">سيظهر جدول حصصك هنا فور تحديثه من قبل الإدارة.</p>
                     </div>
                   )}
-                </div>
+                  </div>
+                </>
               )}
             </div>
           )}
@@ -835,6 +1828,13 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
          <div className="grid gap-8 lg:grid-cols-3">
             {/* Stats */}
             <div className="lg:col-span-1 space-y-6">
+               {activeListenerErrors.wallet && (
+                 <ListenerErrorAlert
+                   title="تعذّر تحميل بيانات المحفظة"
+                   error={activeListenerErrors.wallet}
+                   onRetry={() => retryListener('wallet')}
+                 />
+               )}
                <div className="bg-[#0A0D14] p-8 rounded-[28px] text-white shadow-2xl relative overflow-hidden group">
                  <p className="text-[0.65rem] font-black text-blue-light/60 uppercase tracking-widest mb-1">الرصيد المتاح</p>
                  <div className="flex items-baseline gap-2">
@@ -873,6 +1873,13 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
                {/* Receipt History */}
                <div className="rounded-2xl border border-gray-100 p-6">
                   <h4 className="text-sm font-black text-blue-dark mb-4 border-b pb-2">تاريخ العمليات</h4>
+                  {activeListenerErrors.receipts && (
+                    <ListenerErrorAlert
+                      title="تعذّر تحميل سجل الوصلات"
+                      error={activeListenerErrors.receipts}
+                      onRetry={() => retryListener('receipts')}
+                    />
+                  )}
                   <div className="space-y-4 max-h-[300px] overflow-y-auto pr-1">
                     {myReceipts.length > 0 ? myReceipts.map(r => (
                       <div key={r.id} className="flex items-center justify-between group">
@@ -1227,6 +2234,30 @@ export default function StudentOverview({ activeTab, userData, user }: Props) {
     );
     default: return renderOverview();
   }
+  };
+
+  const levelLabelsMap: Record<string, string> = {
+    '7': 'السنة السابعة أساسي',
+    '8': 'السنة الثامنة أساسي',
+    '9': 'السنة التاسعة أساسي',
+    '1sec': 'الأولى ثانوي',
+    '2sec': 'الثانية ثانوي',
+    '3sec': 'الثالثة ثانوي',
+    '4sec': 'باكالوريا',
+  };
+
+  return (
+    <>
+      {renderActiveTabContent()}
+      <LockedLessonModal
+        item={lockedPromptItem}
+        onClose={() => setLockedPromptItem(null)}
+        userRole="student"
+        levelLabel={levelLabelsMap[String(lockedPromptItem?.level || userData?.level || '')] || undefined}
+        onSubscribe={() => setSearchParams({ tab: 'wallet' })}
+      />
+    </>
+  );
 }
 
 function StatCard({ icon, label, value, trend, color }: { icon: any, label: string, value: string, trend: string, color: string }) {
@@ -1257,6 +2288,42 @@ function StatCard({ icon, label, value, trend, color }: { icon: any, label: stri
            <span className="text-[0.68rem] font-bold text-gray-400">{trend}</span>
         </div>
       </div>
+    </div>
+  );
+}
+
+function ListenerErrorAlert({
+  error,
+  onRetry,
+  title,
+}: {
+  error: FirestoreClassifiedError;
+  onRetry: () => void;
+  title: string;
+}) {
+  return (
+    <div
+      role="alert"
+      className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 p-4 text-right text-amber-900"
+      dir="rtl"
+    >
+      <div className="flex items-start gap-3">
+        <AlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-600" />
+        <div>
+          <p className="text-xs font-black">{title}</p>
+          <p className="mt-0.5 text-[0.75rem] font-bold text-amber-800/90">
+            {error.userMessage}
+          </p>
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={onRetry}
+        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-white px-3.5 py-2 text-xs font-black text-amber-900 border border-amber-200 shadow-sm hover:bg-amber-100 transition-colors"
+      >
+        <RefreshCw size={14} />
+        <span>إعادة المحاولة</span>
+      </button>
     </div>
   );
 }

@@ -1,0 +1,685 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 1. Primitives & Trusted Identity Helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-:.]+$');
+    }
+
+    // Bootstrapped admins: explicit UID or verified official admin email only
+    function isFastAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == 'XaJrcf366oPDaeqJkAFtWSiyuJ03' ||
+        (
+          request.auth.token.get('email_verified', false) == true &&
+          request.auth.token.get('email', '').lower() in [
+            'academy.masartamayoz@gmail.com',
+            'masartamayoz@gmail.com',
+            'centrekhawarizmi2020@gmail.com'
+          ]
+        )
+      );
+    }
+
+    // Authoritative Admin check: Custom Claims (set via Admin SDK) OR verified bootstrap admin
+    // NEVER trusts client-writable userType in Firestore for Admin privileges
+    function isAdmin() {
+      return isFastAdmin() || (
+        isSignedIn() && (
+          request.auth.token.get('role', '') == 'admin' ||
+          request.auth.token.get('admin', false) == true
+        )
+      );
+    }
+
+    function hasMyUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getMyUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Teacher / Parent roles: Custom Claims OR immutable-to-self Firestore userType
+    function isTeacher() {
+      return isAdmin() || (
+        isSignedIn() && (
+          request.auth.token.get('role', '') == 'teacher' ||
+          (hasMyUserDoc() && getMyUserData().get('userType', '') == 'teacher')
+        )
+      );
+    }
+
+    function isParent() {
+      return isAdmin() || (
+        isSignedIn() && (
+          request.auth.token.get('role', '') == 'parent' ||
+          (hasMyUserDoc() && getMyUserData().get('userType', '') == 'parent')
+        )
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isParentOf(childId) {
+      return isSignedIn() &&
+             isValidId(childId) &&
+             exists(/databases/$(database)/documents/parentChildren/$(request.auth.uid + '_' + childId));
+    }
+
+    function isMeSubscribed() {
+      return isAdmin() ||
+             isTeacher() ||
+             (hasMyUserDoc() && getMyUserData().get('subscriptionStatus', 'inactive') == 'active');
+    }
+
+    function isChildSubscribed(childId) {
+      return isParentOf(childId) &&
+             exists(/databases/$(database)/documents/users/$(childId)) &&
+             get(/databases/$(database)/documents/users/$(childId)).data.get('subscriptionStatus', 'inactive') == 'active';
+    }
+
+    function isTeachersGroup(groupId) {
+      return isValidId(groupId) &&
+             exists(/databases/$(database)/documents/groups/$(groupId)) &&
+             get(/databases/$(database)/documents/groups/$(groupId)).data.get('teacherId', '') == request.auth.uid;
+    }
+
+    // Server-verified free live session lookup (NEVER trusts client-supplied isFree flag)
+    function isFreeLiveSession(sessionId) {
+      return isValidId(sessionId) &&
+             exists(/databases/$(database)/documents/teacherSessions/$(sessionId)) &&
+             get(/databases/$(database)/documents/teacherSessions/$(sessionId)).data.get('isFree', false) == true;
+    }
+
+    // Deterministic content entitlements (managed strictly by Cloud Functions / Admin)
+    function isEntitlementWindowActive(w) {
+      return w is map &&
+             w.get('startMs', 0) is int &&
+             w.get('endMs', 0) is int &&
+             w.get('endMs', 0) > 0 &&
+             request.time.toMillis() >= w.get('startMs', 0) &&
+             request.time.toMillis() <= w.get('endMs', 0);
+    }
+
+    function hasEntitlementInMap(m, targetLevel) {
+      return m is map && (
+        isEntitlementWindowActive(m.get('all', {})) ||
+        (targetLevel is string && targetLevel != '' && isEntitlementWindowActive(m.get(targetLevel, {})))
+      );
+    }
+
+    function hasSharedGrantDocAccess(docData, myLevel, myGroup, targetLevel) {
+      return hasEntitlementInMap(docData.get('anyToLevel', {}), targetLevel) ||
+             (
+               myLevel is string && myLevel != '' &&
+               docData.get('byStudentLevel', {}) is map &&
+               hasEntitlementInMap(docData.get('byStudentLevel', {}).get(myLevel, {}), targetLevel)
+             ) ||
+             (
+               myGroup is string && myGroup != '' &&
+               docData.get('byGroup', {}) is map &&
+               hasEntitlementInMap(docData.get('byGroup', {}).get(myGroup, {}), targetLevel)
+             );
+    }
+
+    function hasSharedGrantAccess(targetLevel) {
+      return exists(/databases/$(database)/documents/contentEntitlements/shared_grants) &&
+             hasSharedGrantDocAccess(
+               get(/databases/$(database)/documents/contentEntitlements/shared_grants).data,
+               hasMyUserDoc() ? getMyUserData().get('level', '') : '',
+               hasMyUserDoc() ? getMyUserData().get('group', '') : '',
+               targetLevel
+             );
+    }
+
+    function hasUserGrantAccess(targetLevel) {
+      return exists(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid )) &&
+             hasEntitlementInMap(
+               get(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid )).data.get('levels', {}),
+               targetLevel
+             );
+    }
+
+    function isValidChildSharedGrant(grant) {
+      return isEntitlementWindowActive(grant) &&
+             grant.get('childId', '') is string &&
+             grant.get('childId', '') != '' &&
+             isParentOf(grant.get('childId', '')) &&
+             exists(/databases/$(database)/documents/users/$(grant.get('childId', ''))) &&
+             (
+               grant.get('reqChildLevel', '') == '' ||
+               get(/databases/$(database)/documents/users/$(grant.get('childId', ''))).data.get('level', '') == grant.get('reqChildLevel', '')
+             ) &&
+             (
+               grant.get('reqChildGroup', '') == '' ||
+               get(/databases/$(database)/documents/users/$(grant.get('childId', ''))).data.get('group', '') == grant.get('reqChildGroup', '')
+             );
+    }
+
+    function hasParentChildSharedGrant(targetLevel) {
+      return hasMyUserDoc() &&
+             getMyUserData().get('userType', '') == 'parent' &&
+             exists(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid )) &&
+             (
+               isValidChildSharedGrant(
+                 get(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid ))
+                   .data.get('childSharedGrants', {})
+                   .get('all', {})
+               ) ||
+               (
+                 targetLevel is string && targetLevel != '' &&
+                 isValidChildSharedGrant(
+                   get(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid ))
+                     .data.get('childSharedGrants', {})
+                     .get(targetLevel, {})
+                 )
+               )
+             );
+    }
+
+    function hasActiveContentEntitlement(targetLevel) {
+      return hasSharedGrantAccess(targetLevel) ||
+             hasUserGrantAccess(targetLevel) ||
+             hasParentChildSharedGrant(targetLevel);
+    }
+
+    function isValidSubscribedChildEntry(childId, targetLevel, targetGroup) {
+      return childId is string &&
+             childId != '' &&
+             isParentOf(childId) &&
+             exists(/databases/$(database)/documents/users/$(childId)) &&
+             get(/databases/$(database)/documents/users/$(childId)).data.get('subscriptionStatus', 'inactive') == 'active' &&
+             get(/databases/$(database)/documents/users/$(childId)).data.get('level', '') == targetLevel &&
+             (
+               targetGroup == '' ||
+               get(/databases/$(database)/documents/users/$(childId)).data.get('group', '') == targetGroup
+             );
+    }
+
+    function hasParentSubscribedChildInLevel(targetLevel) {
+      return exists(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid )) &&
+             isValidSubscribedChildEntry(
+               get(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid ))
+                 .data.get('childSubscribedLevels', {})
+                 .get(targetLevel, ''),
+               targetLevel,
+               ''
+             );
+    }
+
+    function hasParentSubscribedChildForSession(targetLevel, targetGroup) {
+      return exists(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid )) &&
+             (
+               targetGroup == ''
+                 ? isValidSubscribedChildEntry(
+                     get(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid ))
+                       .data.get('childSubscribedLevels', {})
+                       .get(targetLevel, ''),
+                     targetLevel,
+                     ''
+                   )
+                 : isValidSubscribedChildEntry(
+                     get(/databases/$(database)/documents/contentEntitlements/$( 'user_' + request.auth.uid ))
+                       .data.get('childSubscribedGroupByLevel', {})
+                       .get(targetLevel + '__' + targetGroup, ''),
+                     targetLevel,
+                     targetGroup
+                   )
+             );
+    }
+
+    function isSubscribedForLevel(targetLevel) {
+      return hasMyUserDoc() &&
+             targetLevel is string &&
+             targetLevel != '' &&
+             (
+               (
+                 getMyUserData().get('userType', 'student') != 'parent' &&
+                 getMyUserData().get('subscriptionStatus', 'inactive') == 'active' &&
+                 getMyUserData().get('level', '') == targetLevel
+               ) ||
+               (
+                 getMyUserData().get('userType', '') == 'parent' &&
+                 hasParentSubscribedChildInLevel(targetLevel)
+               )
+             );
+    }
+
+    function isSubscribedForSession(targetLevel, targetGroup) {
+      return hasMyUserDoc() &&
+             targetLevel is string &&
+             targetLevel != '' &&
+             (
+               (
+                 getMyUserData().get('userType', 'student') != 'parent' &&
+                 getMyUserData().get('subscriptionStatus', 'inactive') == 'active' &&
+                 getMyUserData().get('level', '') == targetLevel &&
+                 (targetGroup == '' || getMyUserData().get('group', '') == targetGroup)
+               ) ||
+               (
+                 getMyUserData().get('userType', '') == 'parent' &&
+                 hasParentSubscribedChildForSession(targetLevel, targetGroup)
+               )
+             );
+    }
+
+    // 2. Entity Validation Helpers (Anti-Update-Gap & Anti-Poisoning)
+    function isValidSelfUserCreate() {
+      return !('password' in incoming()) &&
+             incoming().keys().hasAll(['firstName', 'lastName', 'email', 'userType', 'subscriptionStatus']) &&
+             incoming().keys().hasOnly([
+               'firstName', 'lastName', 'displayName', 'email', 'phone',
+               'parentFirstName', 'parentLastName', 'parentName',
+               'userType', 'level', 'birthDate', 'wilaya', 'moughataa', 'school', 'address',
+               'registrationCompleted', 'createdAt', 'uid'
+             ]) &&
+             incoming().userType in ['student', 'parent'] &&
+             incoming().subscriptionStatus == 'inactive' &&
+             incoming().firstName is string && incoming().firstName.size() >= 1 && incoming().firstName.size() <= 100 &&
+             incoming().lastName is string && incoming().lastName.size() >= 1 && incoming().lastName.size() <= 100 &&
+             incoming().email is string && incoming().email.size() >= 3 && incoming().email.size() <= 200 &&
+             (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 32)) &&
+             (!('level' in incoming()) || (incoming().level is string && incoming().level.size() <= 20)) &&
+             (!('wilaya' in incoming()) || (incoming().wilaya is string && incoming().wilaya.size() <= 80)) &&
+             (!('address' in incoming()) || (incoming().address is string && incoming().address.size() <= 200)) &&
+             (!('uid' in incoming()) || incoming().uid == request.auth.uid);
+    }
+
+    function isValidSelfUserUpdate() {
+      return !('password' in incoming()) && (
+        // Action 1: Owner updates safe personal profile fields only (phone changes disabled without verification)
+        // Note: 'password' may appear in affectedKeys ONLY when deleted (since !('password' in incoming()) is enforced above)
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'firstName', 'lastName', 'displayName',
+            'birthDate', 'wilaya', 'moughataa', 'school', 'address',
+            'parentFirstName', 'parentLastName', 'parentName',
+            'subject', 'level', 'updatedAt', 'password'
+          ]) &&
+          (!('displayName' in incoming().diff(existing()).affectedKeys()) || (incoming().displayName is string && incoming().displayName.size() <= 150)) &&
+          (!('wilaya' in incoming().diff(existing()).affectedKeys()) || (incoming().wilaya is string && incoming().wilaya.size() <= 80)) &&
+          (!('level' in incoming().diff(existing()).affectedKeys()) || (incoming().level is string && incoming().level.size() <= 20)) &&
+          // Students may only change their own level during June-August window
+          (
+            !('level' in incoming().diff(existing()).affectedKeys()) ||
+            incoming().get('level', '') == existing().get('level', '') ||
+            existing().get('userType', 'student') != 'student' ||
+            request.time.month() in [6, 7, 8]
+          )
+        ) ||
+        // Action 2: Client-side expired subscription auto-downgrade only (never activation)
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['subscriptionStatus']) &&
+          existing().get('subscriptionStatus', 'inactive') == 'active' &&
+          incoming().subscriptionStatus == 'inactive'
+        )
+      );
+    }
+
+    function isValidAttendanceCreate() {
+      return incoming().keys().hasAll(['userId', 'userType', 'groupId', 'timestamp']) &&
+             incoming().keys().hasOnly([
+               'userId', 'userName', 'userType', 'groupId', 'groupName',
+               'meetLink', 'sessionId', 'timestamp'
+             ]) &&
+             incoming().userId is string && incoming().userId.size() <= 128 &&
+             incoming().userType in ['student', 'teacher', 'admin'] &&
+             incoming().groupId is string && incoming().groupId.size() <= 128 &&
+             (!('userName' in incoming()) || (incoming().userName is string && incoming().userName.size() <= 150)) &&
+             (!('groupName' in incoming()) || (incoming().groupName is string && incoming().groupName.size() <= 150)) &&
+             (!('meetLink' in incoming()) || (incoming().meetLink is string && incoming().meetLink.size() <= 500)) &&
+             (!('sessionId' in incoming()) || (incoming().sessionId is string && incoming().sessionId.size() <= 128)) &&
+             incoming().timestamp == request.time;
+    }
+
+    function isValidTeacherSessionWrite() {
+      return incoming().keys().hasAll(['teacherId', 'status']) &&
+             incoming().teacherId is string && incoming().teacherId.size() <= 128 &&
+             incoming().status in ['scheduled', 'completed', 'cancelled'] &&
+             (!('title' in incoming()) || (incoming().title is string && incoming().title.size() <= 200)) &&
+             (!('meetLink' in incoming()) || (incoming().meetLink is string && incoming().meetLink.size() <= 500));
+    }
+
+    function isValidReceiptCreate() {
+      return incoming().keys().hasAll(['userId', 'receiptURL', 'planId', 'status']) &&
+             incoming().keys().hasOnly([
+               'userId', 'parentId', 'userName', 'userEmail', 'parentName',
+               'receiptURL', 'planName', 'planId', 'price', 'paymentMethod',
+               'status', 'level', 'createdAt'
+             ]) &&
+             incoming().userId is string && isValidId(incoming().userId) &&
+             incoming().receiptURL is string && incoming().receiptURL.size() >= 10 && incoming().receiptURL.size() <= 1000 &&
+             incoming().receiptURL.matches('^https://.*') &&
+             incoming().planId is string && incoming().planId.size() >= 1 && incoming().planId.size() <= 64 &&
+             incoming().status == 'pending' &&
+             incoming().createdAt == request.time;
+    }
+
+    function isValidPayoutCreate() {
+      return incoming().keys().hasAll(['teacherId', 'amount', 'status', 'createdAt']) &&
+             incoming().keys().hasOnly(['teacherId', 'teacherName', 'amount', 'status', 'createdAt']) &&
+             incoming().teacherId is string && isValidId(incoming().teacherId) &&
+             incoming().amount is number && incoming().amount >= 100 && incoming().amount <= 100000 &&
+             incoming().status == 'pending' &&
+             incoming().createdAt == request.time;
+    }
+
+    function isValidContactCreate() {
+      return incoming().keys().hasAll(['name', 'email', 'message', 'createdAt']) &&
+             incoming().keys().hasOnly(['name', 'email', 'phone', 'subject', 'message', 'createdAt']) &&
+             incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 120 &&
+             incoming().email is string && incoming().email.size() >= 3 && incoming().email.size() <= 150 &&
+             (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 32)) &&
+             (!('subject' in incoming()) || (incoming().subject is string && incoming().subject.size() <= 120)) &&
+             incoming().message is string && incoming().message.size() >= 3 && incoming().message.size() <= 3000 &&
+             incoming().createdAt == request.time;
+    }
+
+    function isSafeThumbnailUrl(url) {
+      return url is string &&
+             url.size() <= 500 &&
+             !url.lower().matches('.*(youtube\\.com|youtu\\.be|ytimg\\.com|youtube-nocookie\\.com).*');
+    }
+
+    function isSafeVideoCatalogDoc(data) {
+      return !('videoUrl' in data) &&
+             !('videoUrls' in data) &&
+             !('pdfText' in data) &&
+             !('pdfSolution' in data) &&
+             !('pdfUrl' in data) &&
+             (!('thumbnailUrl' in data) || isSafeThumbnailUrl(data.thumbnailUrl));
+    }
+
+    function isValidVideoCatalogWrite() {
+      return isSafeVideoCatalogDoc(incoming()) &&
+             incoming().keys().hasAll(['title', 'level', 'type', 'isFree']) &&
+             incoming().keys().hasOnly([
+               'title', 'level', 'type', 'category', 'chapter', 'order',
+               'isFree', 'term', 'trimester', 'modelNumber', 'topics',
+               'thumbnailUrl', 'hasVideo', 'hasPdf', 'hasSolution', 'createdAt', 'updatedAt'
+             ]) &&
+             incoming().title is string && incoming().title.size() <= 300 &&
+             incoming().level is string && incoming().level.size() >= 1 && incoming().level.size() <= 20 &&
+             incoming().type is string && incoming().type.size() >= 1 && incoming().type.size() <= 50 &&
+             incoming().isFree is bool &&
+             (!('category' in incoming()) || (incoming().category is string && incoming().category.size() <= 50)) &&
+             (!('chapter' in incoming()) || (incoming().chapter is string && incoming().chapter.size() <= 150)) &&
+             (!('order' in incoming()) || incoming().order is number) &&
+             (!('term' in incoming()) || (incoming().term is string && incoming().term.size() <= 20)) &&
+             (!('trimester' in incoming()) || (incoming().trimester is string && incoming().trimester.size() <= 20)) &&
+             (!('modelNumber' in incoming()) || (incoming().modelNumber is string && incoming().modelNumber.size() <= 20)) &&
+             (!('thumbnailUrl' in incoming()) || isSafeThumbnailUrl(incoming().thumbnailUrl)) &&
+             (!('hasVideo' in incoming()) || incoming().hasVideo is bool) &&
+             (!('hasPdf' in incoming()) || incoming().hasPdf is bool) &&
+             (!('hasSolution' in incoming()) || incoming().hasSolution is bool) &&
+             (!('topics' in incoming()) || (incoming().topics is list && incoming().topics.size() <= 30));
+    }
+
+    // 3. Collection Rules
+
+    // Users Collection (No public read, no unauthenticated create, no privilege escalation)
+    match /users/{userId} {
+      allow get: if isAdmin() || isOwner(userId) || isParentOf(userId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (isSignedIn() && isOwner(userId) && isValidId(userId) && isValidSelfUserCreate());
+      allow update: if isAdmin() || (isOwner(userId) && isValidId(userId) && isValidSelfUserUpdate());
+      allow delete: if isAdmin();
+    }
+
+    // Wallets Collection (Financial balances managed strictly by Admin / Cloud Functions)
+    match /wallets/{userId} {
+      allow get: if isAdmin() || isOwner(userId) || isParentOf(userId);
+      allow list: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // Attendance Collection
+    match /attendance/{attendanceId} {
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        (isTeacher() && isTeachersGroup(existing().get('groupId', ''))) ||
+        existing().userId == request.auth.uid ||
+        (isParentOf(existing().userId) && isChildSubscribed(existing().userId))
+      );
+      allow create: if isSignedIn() && (
+        isAdmin() ||
+        (
+          isTeacher() &&
+          isValidAttendanceCreate() &&
+          incoming().userId == request.auth.uid &&
+          incoming().userType == 'teacher' &&
+          (
+            isTeachersGroup(incoming().get('groupId', '')) ||
+            (
+              incoming().get('sessionId', '') != '' &&
+              exists(/databases/$(database)/documents/teacherSessions/$(incoming().sessionId)) &&
+              get(/databases/$(database)/documents/teacherSessions/$(incoming().sessionId)).data.get('teacherId', '') == request.auth.uid
+            )
+          )
+        ) ||
+        (
+          isValidAttendanceCreate() &&
+          incoming().userId == request.auth.uid &&
+          incoming().userType == 'student' &&
+          (
+            isMeSubscribed() ||
+            isFreeLiveSession(incoming().get('sessionId', ''))
+          )
+        )
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Groups Collection (Restricted to Admin, assigned Teacher, or Subscribed Group Member / Subscribed Parent)
+    match /groups/{groupId} {
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        (isTeacher() && existing().get('teacherId', '') == request.auth.uid) ||
+        (isMeSubscribed() && getMyUserData().get('group', '') == existing().get('name', '__none__')) ||
+        (isParent() && isMeSubscribed())
+      );
+      allow write: if isAdmin();
+    }
+
+    // Videos Collection (Free items, level-scoped subscriptions, or active entitlements; NEVER globally open)
+    match /videos/{videoId} {
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        isTeacher() ||
+        existing().get('isFree', false) == true ||
+        isSubscribedForLevel(existing().get('level', '')) ||
+        hasActiveContentEntitlement(existing().get('level', ''))
+      );
+      allow write: if isAdmin();
+    }
+
+    // Receipts Collection
+    match /receipts/{receiptId} {
+      allow read: if isAdmin() || (isSignedIn() && (existing().userId == request.auth.uid || existing().get('parentId', '') == request.auth.uid));
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        isValidReceiptCreate() &&
+        (
+          (incoming().userId == request.auth.uid && !('parentId' in incoming())) ||
+          (isParent() && incoming().get('parentId', '') == request.auth.uid && isParentOf(incoming().userId))
+        )
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Payout Requests
+    match /payoutRequests/{requestId} {
+      allow read: if isAdmin() || (isTeacher() && existing().teacherId == request.auth.uid);
+      allow create: if isAdmin() || (
+        isTeacher() &&
+        isValidPayoutCreate() &&
+        incoming().teacherId == request.auth.uid
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Messages Collection
+    match /messages/{messageId} {
+      allow read: if isAdmin() || (isSignedIn() && existing().recipientId == request.auth.uid);
+      allow create: if isAdmin();
+      allow update: if isAdmin() || (
+        isSignedIn() &&
+        existing().recipientId == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead']) &&
+        incoming().isRead is bool
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Teacher Sessions (Level + Group scoped for paid sessions; free sessions remain open to signed-in users)
+    match /teacherSessions/{sessionId} {
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        (isTeacher() && existing().get('teacherId', '') == request.auth.uid) ||
+        existing().get('isFree', false) == true ||
+        isSubscribedForSession(existing().get('level', ''), existing().get('groupName', '')) ||
+        hasActiveContentEntitlement(existing().get('level', ''))
+      );
+      allow create: if isAdmin() || (
+        isTeacher() &&
+        isValidTeacherSessionWrite() &&
+        incoming().teacherId == request.auth.uid &&
+        incoming().status == 'scheduled'
+      );
+      allow update: if isAdmin() || (
+        isTeacher() &&
+        existing().get('teacherId', '') == request.auth.uid &&
+        incoming().teacherId == existing().teacherId &&
+        isValidTeacherSessionWrite()
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Parent-Child links (Created/modified by Admin or Admin-SDK Cloud Functions; parents may canonicalize verified legacy auto-ID links)
+    match /parentChildren/{linkId} {
+      allow read: if isAdmin() || (isSignedIn() && (existing().parentId == request.auth.uid || existing().childId == request.auth.uid));
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        isParent() &&
+        isValidId(linkId) &&
+        incoming().keys().hasAll(['parentId', 'childId', 'migratedFromLinkId']) &&
+        incoming().keys().hasOnly(['parentId', 'childId', 'migratedFromLinkId', 'createdAt']) &&
+        incoming().parentId == request.auth.uid &&
+        incoming().childId is string &&
+        isValidId(incoming().childId) &&
+        linkId == request.auth.uid + '_' + incoming().childId &&
+        incoming().migratedFromLinkId is string &&
+        isValidId(incoming().migratedFromLinkId) &&
+        incoming().migratedFromLinkId != linkId &&
+        exists(/databases/$(database)/documents/parentChildren/$(incoming().migratedFromLinkId)) &&
+        get(/databases/$(database)/documents/parentChildren/$(incoming().migratedFromLinkId)).data.parentId == request.auth.uid &&
+        get(/databases/$(database)/documents/parentChildren/$(incoming().migratedFromLinkId)).data.childId == incoming().childId
+      );
+      allow update: if isAdmin();
+      allow delete: if isAdmin() || (isSignedIn() && isParent() && existing().parentId == request.auth.uid);
+    }
+
+    // Transactions Collection (Legacy/Supporting)
+    match /transactions/{transactionId} {
+      allow read: if isAdmin() || (isSignedIn() && (existing().get('parentId', '') == request.auth.uid || existing().get('userId', '') == request.auth.uid));
+      allow write: if isAdmin();
+    }
+
+    // Content Access Rules (Scoped so users never read other users' emails/UIDs)
+    match /contentAccessRules/{ruleId} {
+      allow read: if isAdmin() || (
+        isSignedIn() &&
+        existing().get('isActive', false) == true &&
+        (
+          existing().get('type', '') == 'level_free' ||
+          request.auth.uid in existing().get('userIds', []) ||
+          (
+            request.auth.token.get('email_verified', false) == true &&
+            request.auth.token.get('email', '').lower() in existing().get('userEmails', [])
+          )
+        )
+      );
+      allow write: if isAdmin();
+    }
+
+    // Free Offer Rules (Scoped so users never read other users' emails/UIDs)
+    match /freeOfferRules/{ruleId} {
+      allow read: if isAdmin() || (
+        isSignedIn() &&
+        existing().get('isActive', false) == true &&
+        (
+          existing().get('targetType', '') == 'level' ||
+          request.auth.uid in existing().get('studentIds', []) ||
+          request.auth.uid in existing().get('parentIds', []) ||
+          (
+            existing().get('targetType', '') == 'group' &&
+            existing().get('groupName', '') != '' &&
+            hasMyUserDoc() &&
+            getMyUserData().get('group', '') == existing().get('groupName', '')
+          )
+        )
+      );
+      allow write: if isAdmin();
+    }
+
+    // Materialized Content Entitlements (Written only by Cloud Functions / Admin; read scoped strictly to shared_grants or caller's own user doc)
+    match /contentEntitlements/{grantId} {
+      allow get: if isAdmin() || (
+        isSignedIn() &&
+        grantId != '_sync_meta' &&
+        (grantId == 'shared_grants' || grantId == 'user_' + request.auth.uid)
+      );
+      allow list, write: if isAdmin();
+    }
+
+    // Contacts Collection (Schema + size validated public create)
+    match /contacts/{contactId} {
+      allow create: if isValidContactCreate();
+      allow read, update, delete: if isAdmin();
+    }
+
+    // Server-only Collections (Cloud Functions / Admin SDK only — zero client read/write to prevent enumeration & brute-force bypass)
+    match /phoneIndex/{phoneKey} {
+      allow read, write: if false;
+    }
+
+    match /authRateLimits/{limitKey} {
+      allow read, write: if false;
+    }
+
+    // Connectivity Test (Read-only single-doc get; no write allowed)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Lesson Catalog Projection (Metadata-only for signed-in users; zero paid media/PDF URLs)
+    match /videoCatalog/{videoId} {
+      allow get: if isSignedIn() && isValidId(videoId) && isSafeVideoCatalogDoc(existing());
+      allow list: if isSignedIn();
+      allow create, update: if isAdmin() && isValidId(videoId) && isValidVideoCatalogWrite();
+      allow delete: if isAdmin() && isValidId(videoId);
+    }
+  }
+}

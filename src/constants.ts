@@ -1,4 +1,6 @@
 import { Rocket, Sun, PlayCircle, Calendar, Zap } from 'lucide-react';
+import d17QrCode from '@/src/assets/images/d17_qr_code_1779523901315.png';
+import { ACADEMY_CONTACT } from '@/src/constants/contact';
 
 export const SUBSCRIPTION_PLANS = [
   { 
@@ -74,8 +76,6 @@ export const SUBSCRIPTION_PLANS = [
   }
 ];
 
-import d17QrCode from '@/src/assets/images/d17_qr_code_1779523901315.png';
-
 export const PAYMENT_METHODS = [
   { 
     id: 'bank', 
@@ -95,8 +95,8 @@ export const PAYMENT_METHODS = [
     id: 'd17', 
     name: 'محفظة D17', 
     bankName: 'تطبيق D17 البريد التونسي',
-    details: 'رقم الهاتف المربوط: 98346706',
-    phone: '98346706',
+    details: `رقم الهاتف المربوط: ${ACADEMY_CONTACT.whatsapp.localNumber}`,
+    phone: ACADEMY_CONTACT.whatsapp.localNumber,
     qrCode: d17QrCode
   }
 ];

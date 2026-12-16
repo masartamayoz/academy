@@ -4,7 +4,7 @@ import { Check, X, ShieldQuestion, Tag, PlayCircle, Calendar, Rocket, Sun, Recei
 import React, { useState, useEffect } from 'react';
 import { cn } from '@/src/lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
-import { auth, db } from '../lib/firebase';
+import { auth, db, OperationType, reportFirestoreListenerError } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { collection, addDoc, serverTimestamp, doc, getDoc } from 'firebase/firestore';
 import { motion, AnimatePresence } from 'motion/react';
@@ -19,14 +19,29 @@ export default function PricingPage() {
   const navigate = useNavigate();
 
   useEffect(() => {
+    let disposed = false;
     const unsubscribe = onAuthStateChanged(auth, async (u) => {
+      if (disposed) return;
       setUser(u);
-      if (u) {
+      if (!u) {
+        setUserData(null);
+        return;
+      }
+      try {
         const snap = await getDoc(doc(db, 'users', u.uid));
-        if (snap.exists()) setUserData(snap.data());
+        if (!disposed && auth.currentUser?.uid === u.uid && snap.exists()) {
+          setUserData(snap.data());
+        }
+      } catch (err) {
+        if (!disposed && auth.currentUser?.uid === u.uid) {
+          reportFirestoreListenerError(err, OperationType.GET, `users/${u.uid}`);
+        }
       }
     });
-    return () => unsubscribe();
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
   }, []);
 
   const handleSubscribeClick = (plan: any) => {

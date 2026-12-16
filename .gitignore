@@ -36,3 +36,19 @@ dist-ssr/
 .env.development.local
 .env.test.local
 .env.production.local
+
+# Pre-deployment local backups
+backups/
+
+# Firebase CLI cache, emulator debug logs, and Functions secrets/env
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+pubsub-debug.log*
+functions/.env
+functions/.env.*
+!functions/.env.example
+functions/.secret.*
+
+

@@ -12,13 +12,19 @@ import Profile from './pages/Profile';
 import About from './pages/About';
 import Contact from './pages/Contact';
 import Pricing from './pages/Pricing';
+import AppShell from './components/layout/AppShell';
 
 const router = createBrowserRouter([
   { path: '/', element: <Home /> },
   { path: '/auth', element: <Auth /> },
-  { path: '/dashboard', element: <Dashboard /> },
-  { path: '/courses', element: <Courses /> },
-  { path: '/profile', element: <Profile /> },
+  {
+    element: <AppShell />,
+    children: [
+      { path: '/dashboard', element: <Dashboard /> },
+      { path: '/courses', element: <Courses /> },
+      { path: '/profile', element: <Profile /> },
+    ],
+  },
   { path: '/about', element: <About /> },
   { path: '/contact', element: <Contact /> },
   { path: '/pricing', element: <Pricing /> },

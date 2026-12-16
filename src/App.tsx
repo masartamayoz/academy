@@ -8,6 +8,8 @@ import Profile from '@/src/pages/Profile';
 import Pricing from '@/src/pages/Pricing';
 import About from '@/src/pages/About';
 import Contact from '@/src/pages/Contact';
+import AppShell from '@/src/components/layout/AppShell';
+import FloatingContactDock from '@/src/components/common/FloatingContactDock';
 
 export default function App() {
   return (
@@ -16,13 +18,16 @@ export default function App() {
       <Routes>
         <Route path="/" element={<Home />} />
         <Route path="/auth" element={<Auth />} />
-        <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/courses" element={<Courses />} />
-        <Route path="/profile" element={<Profile />} />
+        <Route element={<AppShell />}>
+          <Route path="/dashboard" element={<Dashboard />} />
+          <Route path="/courses" element={<Courses />} />
+          <Route path="/profile" element={<Profile />} />
+        </Route>
         <Route path="/pricing" element={<Pricing />} />
         <Route path="/about" element={<About />} />
         <Route path="/contact" element={<Contact />} />
       </Routes>
+      <FloatingContactDock />
     </Router>
   );
 }

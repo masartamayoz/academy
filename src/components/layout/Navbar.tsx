@@ -1,15 +1,19 @@
 import { useState, useEffect } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { auth } from '@/src/lib/firebase';
-import { onAuthStateChanged, signOut, User } from 'firebase/auth';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import { signOutSession } from '@/src/lib/mobileAuthBridge';
 import { Menu, X, User as UserIcon, LogOut, LayoutDashboard, BookOpen, UserCircle, LogIn, UserPlus } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
+import BrandLogo from '@/src/components/common/BrandLogo';
+import WhatsAppButton from '@/src/components/common/WhatsAppButton';
 
 export default function Navbar() {
   const [user, setUser] = useState<User | null>(null);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const location = useLocation();
+  const navigate = useNavigate();
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -19,8 +23,16 @@ export default function Navbar() {
   }, []);
 
   const handleLogout = async () => {
-    await signOut(auth);
-    window.location.href = '/';
+    try {
+      await signOutSession();
+    } catch (err) {
+      console.warn('Navbar sign out warning:', err);
+    } finally {
+      setIsDropdownOpen(false);
+      setIsMenuOpen(false);
+      setUser(null);
+      navigate('/', { replace: true });
+    }
   };
 
   const navLinks = [
@@ -32,26 +44,24 @@ export default function Navbar() {
   ];
 
   return (
-    <header className="sticky top-0 z-[900] bg-gradient-to-r from-blue-dark via-blue-mid to-blue-brand py-3.5 shadow-2xl">
-      <div className="container mx-auto px-5">
-        <div className="flex items-center justify-between gap-4">
-          <Link to="/" className="flex items-center gap-3">
-            <div className="flex h-[52px] w-[52px] items-center justify-center rounded-xl bg-white p-1 shadow-sm">
-              <img src="/logo.png" alt="مسار التميز" className="h-full w-full object-contain" onError={(e) => (e.currentTarget.style.display = 'none')} />
-            </div>
-            <div className="logo-text">
-              <h1 className="text-[1.2rem] font-black text-white leading-tight">أكاديمية مسار التميز</h1>
-              <span className="text-[0.75rem] font-normal text-gold-light">التعليم عن بعد في تونس</span>
+    <header className="sticky top-0 z-[900] bg-gradient-to-r from-blue-dark via-blue-mid to-blue-brand pt-[calc(0.75rem+var(--masar-safe-top))] pb-3 sm:pt-[calc(0.875rem+var(--masar-safe-top))] sm:pb-3.5 shadow-2xl">
+      <div className="container mx-auto px-3 sm:px-5">
+        <div className="flex items-center justify-between gap-2 sm:gap-4">
+          <Link to="/" className="flex items-center gap-2 sm:gap-3 shrink-0 min-w-0">
+            <BrandLogo className="h-[42px] w-[46px] sm:h-[50px] sm:w-[55px] rounded-xl p-1" />
+            <div className="logo-text min-w-0">
+              <h1 className="text-[0.94rem] min-[400px]:text-[1.05rem] sm:text-[1.2rem] font-black text-white leading-tight whitespace-nowrap">أكاديمية مسار التميز</h1>
+              <span className="block text-[0.66rem] sm:text-[0.75rem] font-normal text-gold-light whitespace-nowrap">التعليم عن بعد في تونس</span>
             </div>
           </Link>
 
-          <nav className="hidden items-center gap-1.5 lg:flex">
+          <nav className="hidden items-center gap-1 xl:gap-1.5 lg:flex">
             {navLinks.map((link) => (
               <Link
                 key={link.name}
                 to={link.href}
                 className={cn(
-                  "rounded-lg px-3.5 py-1.75 text-[0.9rem] font-medium text-white/85 transition-all hover:bg-white/10 hover:text-white",
+                  "rounded-lg px-2.5 xl:px-3.5 py-1.75 text-[0.86rem] xl:text-[0.9rem] font-medium text-white/85 transition-all hover:bg-white/10 hover:text-white whitespace-nowrap shrink-0",
                   location.pathname === link.href && "bg-white/10 font-bold text-white text-gold-light"
                 )}
               >
@@ -60,23 +70,25 @@ export default function Navbar() {
             ))}
           </nav>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <WhatsAppButton variant="header" />
+
             {!user ? (
               <>
-                <div className="hidden items-center gap-2.5 sm:flex">
-                  <Link to="/auth" className="rounded-lg border-[1.5px] border-white/40 px-5 py-2 font-Tajawal text-[0.9rem] font-semibold text-white transition-all hover:border-white hover:bg-white/10">
+                <div className="hidden items-center gap-2 sm:flex">
+                  <Link to="/auth" className="rounded-lg border-[1.5px] border-white/40 px-3.5 xl:px-5 py-2 font-Tajawal text-[0.86rem] xl:text-[0.9rem] font-semibold text-white transition-all hover:border-white hover:bg-white/10 whitespace-nowrap shrink-0">
                     تسجيل الدخول
                   </Link>
-                  <Link to="/auth#register" className="rounded-lg bg-gold-brand px-5 py-2 font-Tajawal text-[0.9rem] font-bold text-blue-dark transition-all hover:bg-gold-light hover:-translate-y-0.5">
+                  <Link to="/auth#register" className="rounded-lg bg-gold-brand px-3.5 xl:px-5 py-2 font-Tajawal text-[0.86rem] xl:text-[0.9rem] font-bold text-blue-dark transition-all hover:bg-gold-light hover:-translate-y-0.5 whitespace-nowrap shrink-0">
                     إنشاء حساب
                   </Link>
                 </div>
                 {/* Visible Mobile Login Button */}
                 <Link 
                   to="/auth" 
-                  className="flex items-center gap-1.5 rounded-xl bg-gold-brand px-3.5 py-2 text-[0.82rem] font-black text-blue-dark shadow-md active:scale-95 transition-all sm:hidden"
+                  className="flex h-9 items-center gap-1 rounded-xl bg-gold-brand px-2.5 min-[400px]:px-3 text-[0.75rem] min-[400px]:text-[0.8rem] font-black text-blue-dark shadow-md active:scale-95 transition-all whitespace-nowrap shrink-0 sm:hidden"
                 >
-                  <LogIn size={15} />
+                  <LogIn size={14} className="shrink-0" />
                   <span>دخول الحساب</span>
                 </Link>
               </>
@@ -129,9 +141,10 @@ export default function Navbar() {
             
             <button 
               onClick={() => setIsMenuOpen(!isMenuOpen)}
-              className="flex h-10 w-10 items-center justify-center rounded-lg text-white hover:bg-white/10 lg:hidden"
+              className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-lg text-white hover:bg-white/10 lg:hidden shrink-0"
+              aria-label={isMenuOpen ? 'إغلاق القائمة' : 'فتح القائمة'}
             >
-              {isMenuOpen ? <X size={24} /> : <Menu size={24} />}
+              {isMenuOpen ? <X size={22} /> : <Menu size={22} />}
             </button>
           </div>
         </div>
@@ -139,7 +152,7 @@ export default function Navbar() {
 
       {/* Mobile Nav */}
       {isMenuOpen && (
-        <div className="fixed inset-0 top-[75px] z-[800] bg-blue-dark px-6 py-8 animate-in slide-in-from-right duration-300 lg:hidden flex flex-col justify-between overflow-y-auto">
+        <div className="fixed inset-x-0 bottom-0 top-[calc(66px+var(--masar-safe-top))] z-[800] bg-blue-dark px-6 py-6 pb-[calc(3rem+var(--masar-safe-bottom))] animate-in slide-in-from-right duration-300 lg:hidden flex flex-col justify-between overflow-y-auto">
           <div className="space-y-1">
             {navLinks.map((link) => (
               <Link 
@@ -153,7 +166,12 @@ export default function Navbar() {
             ))}
           </div>
 
-          <div className="pt-6 pb-12 border-t border-white/15">
+          <div className="pt-6 pb-6 border-t border-white/15 space-y-3">
+            <WhatsAppButton
+              variant="full"
+              className="w-full justify-center"
+              onClick={() => setIsMenuOpen(false)}
+            />
             {!user ? (
               <div className="rounded-2xl bg-gradient-to-br from-white/10 to-white/5 p-4 border border-white/20 space-y-3">
                 <div>

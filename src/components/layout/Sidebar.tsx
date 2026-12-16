@@ -1,7 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { auth, db } from '@/src/lib/firebase';
-import { signOut } from 'firebase/auth';
+import { signOutSession } from '@/src/lib/mobileAuthBridge';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   LayoutDashboard, 
@@ -28,6 +27,9 @@ import {
   Gift
 } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
+import BrandLogo from '@/src/components/common/BrandLogo';
+import { WhatsAppIcon } from '@/src/components/common/WhatsAppButton';
+import { buildWhatsAppUrl } from '@/src/constants/contact';
 
 interface SidebarProps {
   user: any;
@@ -46,8 +48,14 @@ export default function Sidebar({ user, userData, isOpen, setIsOpen, isCollapsed
   const name = userData?.firstName ? `${userData.firstName} ${userData.lastName || ''}`.trim() : (user?.displayName || user?.email || '...');
 
   const handleLogout = async () => {
-    await signOut(auth);
-    navigate('/');
+    try {
+      await signOutSession();
+    } catch (err) {
+      console.warn('Sign out warning:', err);
+    } finally {
+      setIsOpen(false);
+      navigate('/', { replace: true });
+    }
   };
 
   const menuItems = {
@@ -116,7 +124,7 @@ export default function Sidebar({ user, userData, isOpen, setIsOpen, isCollapsed
         }}
         transition={{ type: 'spring', stiffness: 300, damping: 30 }}
         className={cn(
-          "fixed inset-y-0 right-0 z-[110] bg-blue-sidebar text-white flex flex-col h-full lg:relative border-l border-white/5 shadow-2xl",
+          "fixed inset-y-0 right-0 z-[110] bg-blue-sidebar text-white flex flex-col h-full pt-[var(--masar-safe-top)] pb-[var(--masar-safe-bottom)] lg:relative border-l border-white/5 shadow-2xl",
           !isOpen && "translate-x-full lg:translate-x-0"
         )}
       >
@@ -126,9 +134,7 @@ export default function Sidebar({ user, userData, isOpen, setIsOpen, isCollapsed
           isCollapsed ? "justify-center px-4" : "p-6"
         )}>
           <Link to="/" className="flex items-center gap-3 overflow-hidden">
-            <div className="h-10 w-10 rounded-xl bg-white p-1.5 shadow-lg shrink-0">
-               <img src="/logo.png" alt="M" className="h-full w-full object-contain" onError={(e) => (e.currentTarget.style.display = 'none')} />
-            </div>
+            <BrandLogo className="h-10 w-11 rounded-xl p-1 shadow-lg" alt="مسار التميز" />
             {!isCollapsed && (
               <motion.div
                 initial={{ opacity: 0, x: 10 }}
@@ -249,6 +255,20 @@ export default function Sidebar({ user, userData, isOpen, setIsOpen, isCollapsed
 
         {/* Bottom Actions */}
         <div className={cn("p-4 border-t border-white/5 space-y-2", isCollapsed ? "px-2" : "p-6")}>
+           <a
+             href={buildWhatsAppUrl()}
+             target="_blank"
+             rel="noopener noreferrer"
+             onClick={() => setIsOpen(false)}
+             className={cn(
+               "flex items-center px-4 py-2.5 rounded-xl bg-[#16a34a]/20 border border-[#22c55e]/30 text-[0.86rem] font-bold text-emerald-300 hover:bg-[#16a34a]/35 hover:text-white transition-all group",
+               isCollapsed ? "justify-center gap-0" : "gap-3.5"
+             )}
+             title={isCollapsed ? "تواصل معنا عبر واتساب" : ""}
+           >
+             <WhatsAppIcon className="h-[18px] w-[18px] text-emerald-400 group-hover:scale-110 transition-all shrink-0" />
+             {!isCollapsed && <span className="whitespace-nowrap">واتساب الإدارة</span>}
+           </a>
            <Link 
              to="/" 
              className={cn(

@@ -173,7 +173,7 @@ export default function PhoneInputWithCountry({
           autoCorrect="off"
           spellCheck="false"
           dir="ltr"
-          className="w-full bg-transparent px-3 py-2.5 text-[0.9rem] font-medium outline-none text-left font-sans placeholder:text-gray-400 placeholder:text-left rounded-r-xl"
+          className="w-full bg-transparent px-3 py-2.5 text-[0.9rem] font-semibold text-slate-900 caret-blue-brand selection:bg-blue-light/20 selection:text-blue-dark outline-none text-left font-sans placeholder:text-slate-400 placeholder:font-normal placeholder:text-left rounded-r-xl"
         />
       </div>
 
@@ -193,7 +193,7 @@ export default function PhoneInputWithCountry({
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
                 placeholder="ابحث عن الدولة أو الرمز الدولي..."
-                className="w-full bg-white rounded-xl border border-gray-200 py-1.5 pr-8 pl-3 text-xs outline-none focus:border-blue-light focus:ring-2 focus:ring-blue-100 text-right"
+                className="w-full bg-white rounded-xl border border-gray-200 py-1.5 pr-8 pl-3 text-xs text-slate-900 placeholder:text-slate-400 caret-blue-brand selection:bg-blue-light/20 selection:text-blue-dark outline-none focus:border-blue-light focus:ring-2 focus:ring-blue-100 text-right"
               />
             </div>
           </div>

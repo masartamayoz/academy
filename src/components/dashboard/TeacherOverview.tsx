@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
-import { db, handleFirestoreError, OperationType } from '@/src/lib/firebase';
-import { collection, query, where, doc, onSnapshot, addDoc, serverTimestamp, orderBy, limit } from 'firebase/firestore';
+import { auth, db, OperationType, reportFirestoreListenerError } from '@/src/lib/firebase';
+import { collection, query, where, doc, onSnapshot, addDoc, serverTimestamp } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import { toast } from 'sonner';
 import { 
@@ -68,85 +68,172 @@ export default function TeacherOverview({ activeTab, userData, user }: Props) {
   };
 
   useEffect(() => {
-    if (!user?.uid) return;
+    const targetUid = user?.uid;
+    if (!targetUid) return;
+
+    let disposed = false;
+    const isCallbackCurrent = () => !disposed && (auth.currentUser?.uid || '') === targetUid;
 
     setLoading(true);
 
     // 1. Snapshot for groups
-    const gQuery = query(collection(db, 'groups'), where('teacherId', '==', user.uid));
-    const unsubGroups = onSnapshot(gQuery, (snap) => {
-      const groups = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      setMyGroups(groups);
-      setLoading(false);
-    });
+    const gQuery = query(collection(db, 'groups'), where('teacherId', '==', targetUid));
+    const unsubGroups = onSnapshot(
+      gQuery,
+      (snap) => {
+        if (!isCallbackCurrent()) return;
+        const groups = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setMyGroups(groups);
+        setLoading(false);
+      },
+      (err) => {
+        if (!isCallbackCurrent()) return;
+        reportFirestoreListenerError(err, OperationType.LIST, 'groups');
+        setLoading(false);
+      }
+    );
 
     // 2. Snapshot for sessions
-    const sQuery = query(collection(db, 'teacherSessions'), where('teacherId', '==', user.uid));
-    const unsubSessions = onSnapshot(sQuery, (snap) => {
-      const docs: any[] = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      docs.sort((a: any, b: any) => {
-        const getTime = (d: any) => {
-          if (!d) return 0;
-          try {
-            const date = new Date(d);
-            return isNaN(date.getTime()) ? 0 : date.getTime();
-          } catch (e) { return 0; }
-        };
-        return getTime(b.dateTime) - getTime(a.dateTime);
-      });
-      setSessions(docs);
-    });
+    const sQuery = query(collection(db, 'teacherSessions'), where('teacherId', '==', targetUid));
+    const unsubSessions = onSnapshot(
+      sQuery,
+      (snap) => {
+        if (!isCallbackCurrent()) return;
+        const docs: any[] = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        docs.sort((a: any, b: any) => {
+          const getTime = (d: any) => {
+            if (!d) return 0;
+            try {
+              const date = new Date(d);
+              return isNaN(date.getTime()) ? 0 : date.getTime();
+            } catch { return 0; }
+          };
+          return getTime(b.dateTime) - getTime(a.dateTime);
+        });
+        setSessions(docs);
+      },
+      (err) => {
+        if (!isCallbackCurrent()) return;
+        reportFirestoreListenerError(err, OperationType.LIST, 'teacherSessions');
+      }
+    );
 
     // 3. Snapshot for wallet
-    const unsubWallet = onSnapshot(doc(db, 'wallets', user.uid), (docSnap) => {
-      if (docSnap.exists()) {
-        const wData = docSnap.data();
-        setWallet(wData);
-        setBalance(parseFloat(wData.balance || '0'));
+    const unsubWallet = onSnapshot(
+      doc(db, 'wallets', targetUid),
+      (docSnap) => {
+        if (!isCallbackCurrent()) return;
+        if (docSnap.exists()) {
+          const wData = docSnap.data();
+          setWallet(wData);
+          setBalance(parseFloat(wData.balance || '0'));
+        }
+      },
+      (err) => {
+        if (!isCallbackCurrent()) return;
+        reportFirestoreListenerError(err, OperationType.GET, `wallets/${targetUid}`);
       }
-    });
+    );
 
-    // 4. Snapshot for attendance (filtered by teacher's groups for security and performance)
-    const unsubAttendance = onSnapshot(collection(db, 'attendance'), (snap) => {
-      setAttendance(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, (err) => {
-      handleFirestoreError(err, OperationType.LIST, 'attendance');
-    });
+    // 4. Snapshot for payout requests
+    const pQuery = query(collection(db, 'payoutRequests'), where('teacherId', '==', targetUid));
+    const unsubPayouts = onSnapshot(
+      pQuery,
+      (snap) => {
+        if (!isCallbackCurrent()) return;
+        setPayoutRequests(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      },
+      (err) => {
+        if (!isCallbackCurrent()) return;
+        reportFirestoreListenerError(err, OperationType.LIST, 'payoutRequests');
+      }
+    );
 
-    // 5. Snapshot for payout requests
-    const pQuery = query(collection(db, 'payoutRequests'), where('teacherId', '==', user.uid));
-    const unsubPayouts = onSnapshot(pQuery, (snap) => {
-      setPayoutRequests(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    });
-
-    // 6. Snapshot for messages
-    const mQuery = query(collection(db, 'messages'), where('recipientId', '==', user.uid));
-    const unsubMessages = onSnapshot(mQuery, (snap) => {
-      const msgs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      msgs.sort((a: any, b: any) => {
-        const getMs = (val: any) => {
-          if (!val) return 0;
-          if (typeof val.toMillis === 'function') return val.toMillis();
-          if (val instanceof Date) return val.getTime();
-          if (val.seconds) return val.seconds * 1000;
-          return new Date(val).getTime() || 0;
-        };
-        return getMs(b.createdAt) - getMs(a.createdAt);
-      });
-      setMessages(msgs.slice(0, 10));
-    }, (err) => {
-      handleFirestoreError(err, OperationType.LIST, 'messages');
-    });
+    // 5. Snapshot for messages
+    const mQuery = query(collection(db, 'messages'), where('recipientId', '==', targetUid));
+    const unsubMessages = onSnapshot(
+      mQuery,
+      (snap) => {
+        if (!isCallbackCurrent()) return;
+        const msgs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        msgs.sort((a: any, b: any) => {
+          const getMs = (val: any) => {
+            if (!val) return 0;
+            if (typeof val.toMillis === 'function') return val.toMillis();
+            if (val instanceof Date) return val.getTime();
+            if (val.seconds) return val.seconds * 1000;
+            return new Date(val).getTime() || 0;
+          };
+          return getMs(b.createdAt) - getMs(a.createdAt);
+        });
+        setMessages(msgs.slice(0, 10));
+      },
+      (err) => {
+        if (!isCallbackCurrent()) return;
+        reportFirestoreListenerError(err, OperationType.LIST, 'messages');
+      }
+    );
 
     return () => {
+      disposed = true;
       unsubGroups();
       unsubSessions();
       unsubWallet();
-      unsubAttendance();
       unsubPayouts();
       unsubMessages();
     };
-  }, [user.uid]);
+  }, [user?.uid]);
+
+  // Scoped snapshot for attendance per teacher's assigned groups
+  useEffect(() => {
+    const targetUid = user?.uid;
+    if (!targetUid || myGroups.length === 0) {
+      setAttendance([]);
+      return;
+    }
+
+    let disposed = false;
+    const isCallbackCurrent = () => !disposed && (auth.currentUser?.uid || '') === targetUid;
+    const groupAttendanceMap = new Map<string, any[]>();
+    const syncAttendance = () => {
+      if (!isCallbackCurrent()) return;
+      const merged = new Map<string, any>();
+      for (const list of groupAttendanceMap.values()) {
+        for (const item of list) {
+          merged.set(item.id, item);
+        }
+      }
+      setAttendance(Array.from(merged.values()));
+    };
+
+    const unsubscribers = myGroups
+      .filter((g) => Boolean(g.id))
+      .map((g) => {
+        const aQuery = query(collection(db, 'attendance'), where('groupId', '==', g.id));
+        return onSnapshot(
+          aQuery,
+          (snap) => {
+            if (!isCallbackCurrent()) return;
+            groupAttendanceMap.set(
+              g.id,
+              snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+            );
+            syncAttendance();
+          },
+          (err) => {
+            if (!isCallbackCurrent()) return;
+            reportFirestoreListenerError(err, OperationType.LIST, `attendance/${g.id}`);
+          }
+        );
+      });
+
+    return () => {
+      disposed = true;
+      for (const unsub of unsubscribers) {
+        unsub();
+      }
+    };
+  }, [user?.uid, myGroups]);
 
   // Update stats whenever sessions or wallet changes
   useEffect(() => {
@@ -182,8 +269,8 @@ export default function TeacherOverview({ activeTab, userData, user }: Props) {
       });
       toast.success('تم إرسال طلب السحب بنجاح. سيتم مراجعته من قبل الإدارة.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'payoutRequests');
-      toast.error('حدث خطأ أثناء إرسال الطلب');
+      const classified = reportFirestoreListenerError(err, OperationType.CREATE, 'payoutRequests');
+      toast.error(classified.userMessage || 'حدث خطأ أثناء إرسال الطلب');
     } finally {
       setRequestingPayout(false);
     }
@@ -194,7 +281,7 @@ export default function TeacherOverview({ activeTab, userData, user }: Props) {
       const { updateDoc } = await import('firebase/firestore');
       await updateDoc(doc(db, 'messages', id), { isRead: true });
     } catch (e) {
-      console.error(e);
+      reportFirestoreListenerError(e, OperationType.UPDATE, `messages/${id}`);
     }
   };
 

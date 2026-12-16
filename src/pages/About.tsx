@@ -1,5 +1,6 @@
 import Navbar from '@/src/components/layout/Navbar';
 import Footer from '@/src/components/layout/Footer';
+import BrandLogo from '@/src/components/common/BrandLogo';
 import { Target, Users, Video, Calendar, Award, Clock, FileText, ShieldCheck, Smartphone, CheckCircle, GraduationCap } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import SEO from '@/src/components/common/SEO';
@@ -117,9 +118,7 @@ export default function About() {
           <div className="container mx-auto px-5">
              <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 items-start">
                 <div className="lg:col-span-4 rounded-3xl bg-white/5 border border-white/10 p-8 text-center backdrop-blur-lg">
-                   <div className="mx-auto mb-5 flex h-24 w-24 items-center justify-center rounded-3xl border-4 border-white/20 bg-white p-2">
-                      <img src="/logo.png" alt="مسار التميز" className="h-full w-full object-contain" />
-                   </div>
+                   <BrandLogo className="mx-auto mb-5 h-24 w-[106px] rounded-3xl border-4 border-white/20 p-2" />
                    <h3 className="text-xl font-bold mb-1">أكاديمية مسار التميز</h3>
                    <p className="text-gold-light text-sm font-semibold mb-6">تعليم الرياضيات عن بعد في تونس</p>
                    

@@ -10,11 +10,13 @@ export default [
       'node_modules/**',
       'public/**',
       'functions/**',
+      'backups/**',
+      'android-integration/**',
       '**/*.d.ts',
     ],
   },
   {
-    files: ['**/*.{js,jsx,ts,tsx}'],
+    files: ['**/*.{js,mjs,jsx,ts,tsx}'],
     languageOptions: {
       parser: tsParser,
       parserOptions: {

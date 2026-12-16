@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "589955939618",
+    "project_id": "masartamayoz",
+    "storage_bucket": "masartamayoz.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:589955939618:android:5e6a4e6045d1f769d1f97b",
+        "android_client_info": {
+          "package_name": "com.masartamayoz.academy"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "589955939618-vihna52kmqq74nq62bb8kfhmjncr2pl8.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAzyyGwOgVGbY0nZgzChvbB1v1lF8Xf-Xs"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "589955939618-vihna52kmqq74nq62bb8kfhmjncr2pl8.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { db, auth } from '@/src/lib/firebase';
-import { collection, query, where, getDocs, doc, getDoc } from 'firebase/firestore';
+import { db, auth, OperationType, reportFirestoreListenerError } from '@/src/lib/firebase';
+import { collection, query, where, getDocs, doc, getDoc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { 
   Search, BookOpen, FileText, Play, Lock, X, 
@@ -9,9 +9,11 @@ import {
   Video, Award, Sun, Sparkles
 } from 'lucide-react';
 import { cn, formatContentTitle } from '@/src/lib/utils';
-import AppShell from '@/src/components/layout/AppShell';
 import SEO from '@/src/components/common/SEO';
+import LessonMiniature from '@/src/components/common/LessonMiniature';
+import LockedLessonModal from '@/src/components/common/LockedLessonModal';
 import { useContentAccess } from '@/src/lib/accessControl';
+import { mergeCatalogWithFreeVideos } from '@/src/lib/videoCatalog';
 
 export default function Courses() {
   const navigate = useNavigate();
@@ -23,9 +25,18 @@ export default function Courses() {
   const [allContent, setAllContent] = useState<any[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [viewerItem, setViewerOpened] = useState<any | null>(null);
+  const [lockedPromptItem, setLockedPromptItem] = useState<any | null>(null);
   const [activeRes, setActiveRes] = useState<{type: 'video' | 'pdf', url: string, name: string} | null>(null);
+  const [parentChildrenDocs, setParentChildrenDocs] = useState<any[]>([]);
 
-  const { isLevelAccessible, hasAccess } = useContentAccess(userData);
+  const {
+    isLevelAccessible,
+    hasAccess,
+    hasEntitlementGrant,
+    entitlementsVersion,
+    rules,
+    freeOffers,
+  } = useContentAccess(userData);
 
   const LEVELS: Record<string, string> = { 
     '7': 'السنة السابعة أساسي', 
@@ -38,24 +49,112 @@ export default function Courses() {
   };
   
   useEffect(() => {
+    let disposed = false;
     const unsub = onAuthStateChanged(auth, async (u) => {
-      if (u) {
+      if (disposed) return;
+      if (!u) {
+        setUserData(null);
+        setParentChildrenDocs([]);
+        setAllContent([]);
+        setLoading(false);
+        return;
+      }
+
+      try {
         const snap = await getDoc(doc(db, 'users', u.uid));
+        if (disposed || auth.currentUser?.uid !== u.uid) return;
+
         if (snap.exists()) {
-          const d = snap.data();
+          const d = { uid: u.uid, ...snap.data() } as any;
           setUserData(d);
-          if (d.level) setCurrentLevel(d.level);
+          if (d.userType === 'parent') {
+            try {
+              const linksSnap = await getDocs(
+                query(collection(db, 'parentChildren'), where('parentId', '==', u.uid))
+              );
+              if (disposed || auth.currentUser?.uid !== u.uid) return;
+
+              const canonicalIdsPresent = new Set(linksSnap.docs.map((docItem) => docItem.id));
+              const dedupedLinks = new Map<string, { linkDocId: string; link: Record<string, any> }>();
+
+              for (const linkDoc of linksSnap.docs) {
+                const link = linkDoc.data() as Record<string, any>;
+                const cId = String(link?.childId || '').trim();
+                if (!cId) continue;
+                const canonicalId = `${u.uid}_${cId}`;
+                const existingEntry = dedupedLinks.get(cId);
+                if (!existingEntry || linkDoc.id === canonicalId) {
+                  dedupedLinks.set(cId, { linkDocId: linkDoc.id, link });
+                }
+              }
+
+              const kids: any[] = [];
+              for (const [cId, entry] of dedupedLinks.entries()) {
+                if (disposed || auth.currentUser?.uid !== u.uid) return;
+                const canonicalId = `${u.uid}_${cId}`;
+                if (entry.linkDocId !== canonicalId && entry.link.parentId === u.uid) {
+                  try {
+                    if (!canonicalIdsPresent.has(canonicalId)) {
+                      const canonicalRef = doc(db, 'parentChildren', canonicalId);
+                      const existingCanonical = await getDoc(canonicalRef).catch(() => null);
+                      if (disposed || auth.currentUser?.uid !== u.uid) return;
+                      if (!existingCanonical?.exists()) {
+                        await setDoc(canonicalRef, {
+                          parentId: u.uid,
+                          childId: cId,
+                          migratedFromLinkId: entry.linkDocId,
+                          createdAt: entry.link.createdAt || serverTimestamp(),
+                        });
+                      }
+                    }
+                    await deleteDoc(doc(db, 'parentChildren', entry.linkDocId)).catch(() => {});
+                  } catch (migErr) {
+                    console.warn(`Failed canonicalizing parent link ${entry.linkDocId}:`, migErr);
+                  }
+                }
+                try {
+                  const cSnap = await getDoc(doc(db, 'users', cId));
+                  if (disposed || auth.currentUser?.uid !== u.uid) return;
+                  if (cSnap.exists()) {
+                    kids.push({ uid: cSnap.id, ...cSnap.data() });
+                  }
+                } catch (childErr) {
+                  console.warn(`Failed loading child ${cId} on /courses:`, childErr);
+                }
+              }
+              if (disposed || auth.currentUser?.uid !== u.uid) return;
+              setParentChildrenDocs(kids);
+              const firstChildLevel = kids.find((k) => k?.level)?.level;
+              if (firstChildLevel) setCurrentLevel(String(firstChildLevel));
+              else if (d.level) setCurrentLevel(String(d.level));
+            } catch (err) {
+              console.warn('Failed loading parent children on /courses:', err);
+            }
+          } else if (d.level) {
+            setCurrentLevel(d.level);
+          }
+        } else {
+          setUserData({ uid: u.uid, email: u.email || '', userType: 'student' });
+          setLoading(false);
+        }
+      } catch (err) {
+        if (!disposed && auth.currentUser?.uid === u.uid) {
+          reportFirestoreListenerError(err, OperationType.GET, `users/${u.uid}`);
+          setLoading(false);
         }
       }
     });
-    return () => unsub();
+    return () => {
+      disposed = true;
+      unsub();
+    };
   }, []);
 
   useEffect(() => {
     if (userData) {
       loadContent();
     }
-  }, [currentLevel, currentType, userData]);
+  }, [currentLevel, currentType, userData, rules, freeOffers, entitlementsVersion, parentChildrenDocs]);
 
   useEffect(() => {
     if (viewerItem) {
@@ -73,41 +172,116 @@ export default function Courses() {
   }, [viewerItem]);
 
   const loadContent = async () => {
-    let targetLevel = currentLevel;
+    const activeAuthUid = auth.currentUser?.uid;
+    if (!activeAuthUid || !userData?.uid || activeAuthUid !== userData.uid) {
+      setAllContent([]);
+      setLoading(false);
+      return;
+    }
+
+    const targetLevel = currentLevel;
+    const role = userData?.userType || 'student';
+    const isStudentSubscribedForLevel =
+      role !== 'parent' &&
+      userData?.subscriptionStatus === 'active' &&
+      String(userData?.level || '') === String(targetLevel);
+    const isParentSubscribedForLevel =
+      role === 'parent' &&
+      parentChildrenDocs.some(
+        (c) =>
+          c?.subscriptionStatus === 'active' &&
+          String(c?.level || '') === String(targetLevel)
+      );
+
+    const hasServerVideoAccess =
+      role === 'admin' ||
+      role === 'teacher' ||
+      isStudentSubscribedForLevel ||
+      isParentSubscribedForLevel ||
+      hasEntitlementGrant(String(targetLevel));
 
     setLoading(true);
     try {
-      const q = query(
-        collection(db, 'videos'), 
-        where('level', '==', String(targetLevel)), 
-        where('type', '==', currentType)
-      );
-      const snap = await getDocs(q);
-      
-      // Sort in-memory instead
-      const docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      docs.sort((a: any, b: any) => {
-        // Sort by order primarily (ascending)
-        if (a.order !== undefined && b.order !== undefined && a.order !== b.order) {
-           return a.order - b.order;
-        }
-        // Fallback to createdAt (descending)
-        const timeA = a.createdAt?.toMillis?.() || a.createdAt || 0;
-        const timeB = b.createdAt?.toMillis?.() || b.createdAt || 0;
-        return timeB - timeA;
-      });
+      let docs: any[] = [];
+      const fetchCatalogAndFreeFallback = async () => {
+        const [catalogSnap, freeSnap] = await Promise.all([
+          getDocs(
+            query(
+              collection(db, 'videoCatalog'),
+              where('level', '==', String(targetLevel))
+            )
+          ).catch((catErr) => {
+            console.warn('Courses videoCatalog query warning:', catErr);
+            return null;
+          }),
+          getDocs(
+            query(
+              collection(db, 'videos'),
+              where('level', '==', String(targetLevel)),
+              where('type', '==', currentType),
+              where('isFree', '==', true)
+            )
+          ).catch((freeErr) => {
+            reportFirestoreListenerError(freeErr, OperationType.LIST, 'videos');
+            return null;
+          }),
+        ]);
+        const catalogDocs = catalogSnap
+          ? catalogSnap.docs.map((d) => ({ id: d.id, ...d.data() }))
+          : [];
+        const freeDocs = freeSnap
+          ? freeSnap.docs.map((d) => ({ id: d.id, ...d.data() }))
+          : [];
+        return mergeCatalogWithFreeVideos(catalogDocs, freeDocs, currentType);
+      };
 
-      setAllContent(docs);
+      if (hasServerVideoAccess) {
+        try {
+          const snap = await getDocs(
+            query(
+              collection(db, 'videos'),
+              where('level', '==', String(targetLevel)),
+              where('type', '==', currentType)
+            )
+          );
+          docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          docs.sort((a: any, b: any) => {
+            if (a.order !== undefined && b.order !== undefined && a.order !== b.order) {
+              return a.order - b.order;
+            }
+            const timeA = a.createdAt?.toMillis?.() || a.createdAt || 0;
+            const timeB = b.createdAt?.toMillis?.() || b.createdAt || 0;
+            return timeB - timeA;
+          });
+        } catch (videoErr: any) {
+          const errCode = String(videoErr?.code || '').toLowerCase();
+          if (errCode.includes('permission-denied') || String(videoErr?.message || '').toLowerCase().includes('permission')) {
+            console.warn('Courses full videos query fallback to catalog:', videoErr);
+            docs = await fetchCatalogAndFreeFallback();
+          } else {
+            throw videoErr;
+          }
+        }
+      } else {
+        docs = await fetchCatalogAndFreeFallback();
+      }
+
+      if (auth.currentUser?.uid === activeAuthUid) {
+        setAllContent(docs);
+      }
     } catch (err) {
-      console.error(err);
-      setAllContent([]);
+      if (auth.currentUser?.uid === activeAuthUid) {
+        reportFirestoreListenerError(err, OperationType.LIST, 'videos');
+        setAllContent([]);
+      }
     } finally {
       setLoading(false);
     }
   };
 
   const hasAugustReviewAccess = (() => {
-    if (!userData || (userData.planId !== 'august_review' && userData.plan !== 'august_review')) return false;
+    if (!userData || userData.subscriptionStatus !== 'active') return false;
+    if (userData.planId !== 'august_review' && userData.plan !== 'august_review') return false;
     const now = new Date();
     const year = now.getFullYear();
     const start = new Date(year, 4, 20); // 20 May (month 4 is May)
@@ -115,7 +289,16 @@ export default function Courses() {
     return now >= start && now <= end;
   })();
 
-  const isSubscribed = userData?.subscriptionStatus === 'active' || hasAugustReviewAccess;
+  const isSubscribed =
+    (userData?.userType !== 'parent' &&
+      (userData?.subscriptionStatus === 'active' || hasAugustReviewAccess) &&
+      String(userData?.level || '') === String(currentLevel)) ||
+    (userData?.userType === 'parent' &&
+      parentChildrenDocs.some(
+        (c) =>
+          c?.subscriptionStatus === 'active' &&
+          String(c?.level || '') === String(currentLevel)
+      ));
   const filtered = allContent.filter(c => 
     c.title?.toLowerCase().includes(searchTerm.toLowerCase()) || 
     c.chapter?.toLowerCase().includes(searchTerm.toLowerCase())
@@ -126,11 +309,26 @@ export default function Courses() {
     return m ? m[1] : null;
   };
 
+  const canBrowseLevel = (lvl: string) => {
+    if (isLevelAccessible(lvl)) return true;
+    const role = userData?.userType || 'student';
+    if (role !== 'parent' && String(userData?.level || '') === String(lvl)) return true;
+    if (role === 'parent' && parentChildrenDocs.some((c) => String(c?.level || '') === String(lvl))) {
+      return true;
+    }
+    return false;
+  };
+
+  const handleOpenCourseItem = (item: any) => {
+    if (hasAccess(item.level, item.isFree)) {
+      setViewerOpened(item);
+      return;
+    }
+    setLockedPromptItem(item);
+  };
+
   return (
-    <AppShell 
-      title="مكتبة الدروس" 
-      description={`اكتشف المحتوى التعليمي لـ ${LEVELS[currentLevel]}`}
-    >
+    <>
       <SEO 
         title={`مكتبة الدروس والتمارين - ${LEVELS[currentLevel] || 'جميع المستويات'}`}
         description={`تصفح وحمل جميع ملخصات مادة الرياضيات، سلاسل التمارين مع الإصلاح، ونماذج الفروض المدرسية لـ ${LEVELS[currentLevel] || 'جميع المستويات الإعدادية والثانوية'} في تونس.`}
@@ -153,9 +351,9 @@ export default function Courses() {
         <aside className="w-[300px] border-l border-gray-100 bg-white hidden lg:flex flex-col shadow-sm">
           <div className="p-8 border-b border-gray-50 bg-gradient-to-br from-blue-dark to-blue-mid">
              <label className="text-[0.65rem] font-black uppercase tracking-[0.15em] text-white/40 mb-4 block">المستوى الدراسي (أساسي)</label>
-             <div className="flex gap-2 mb-6">
+              <div className="flex gap-2 mb-6">
                {['7', '8', '9'].map(lvl => {
-                 const canAccess = isLevelAccessible(lvl);
+                 const canAccess = canBrowseLevel(lvl);
                  
                  return (
                    <button 
@@ -184,7 +382,7 @@ export default function Courses() {
              <label className="text-[0.65rem] font-black uppercase tracking-[0.15em] text-white/40 mb-4 block">المستوى الدراسي (ثانوي)</label>
              <div className="grid grid-cols-2 gap-2">
                {['1sec', '2sec', '3sec', '4sec'].map(lvl => {
-                 const canAccess = isLevelAccessible(lvl);
+                 const canAccess = canBrowseLevel(lvl);
                  
                  return (
                    <button 
@@ -272,7 +470,7 @@ export default function Courses() {
                     className="rounded-xl border border-gray-100 bg-white px-4 py-2 text-xs font-black text-blue-dark outline-none cursor-pointer focus:border-blue-brand transition-colors shadow-sm"
                    >
                      {Object.entries(LEVELS).map(([key, name]) => {
-                       const canAccess = isLevelAccessible(key);
+                       const canAccess = canBrowseLevel(key);
                        return (
                          <option key={key} value={key} disabled={!canAccess}>
                            {name} {!canAccess ? '🔒' : ''}
@@ -356,48 +554,27 @@ export default function Courses() {
                         </div>
 
                         <div className="flex flex-col gap-4 px-2">
-                          {catItems.map((item, idx) => (
+                          {catItems.map((item, idx) => {
+                            const itemAccessible = hasAccess(item.level, item.isFree);
+                            return (
                             <div 
                               key={item.id} 
                               className="group relative flex flex-col md:flex-row items-center gap-6 p-4 rounded-[28px] border border-gray-100 bg-white transition-all duration-500 hover:shadow-[0_15px_40px_rgba(0,0,0,0.06)] hover:-translate-y-1"
                             >
                               {/* Thumbnail Section */}
-                              <div 
-                                className="relative w-full md:w-[180px] aspect-[16/10] rounded-[20px] bg-blue-dark cursor-pointer overflow-hidden shrink-0" 
-                                onClick={() => hasAccess(item.level, item.isFree) && setViewerOpened(item)}
+                              <button
+                                type="button"
+                                onClick={() => handleOpenCourseItem(item)}
+                                aria-label={itemAccessible ? `فتح ${formatContentTitle(item)}` : `محتوى مقفل: ${formatContentTitle(item)}`}
+                                className="relative w-full md:w-[180px] rounded-[20px] cursor-pointer overflow-hidden shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-brand"
                               >
-                                {extractYTId(item.videoUrls?.[0] || item.videoUrl) ? (
-                                  <img 
-                                    src={`https://img.youtube.com/vi/${extractYTId(item.videoUrls?.[0] || item.videoUrl)}/hqdefault.jpg`} 
-                                    className="h-full w-full object-cover opacity-80 group-hover:opacity-100 transition-all duration-700 group-hover:scale-110" 
-                                    alt={item.title}
-                                  />
-                                ) : (
-                                  <div className="flex h-full items-center justify-center text-white/10">
-                                    <FileText size={32} strokeWidth={1} />
-                                  </div>
-                                )}
-                                
-                                <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent opacity-60" />
-                                
-                                {item.isFree && (
-                                  <span className="absolute top-2 right-2 rounded-lg bg-gold-brand px-2 py-0.5 text-[0.55rem] font-black text-blue-dark shadow-lg">مجاني</span>
-                                )}
-
-                                {hasAccess(item.level, item.isFree) && (
-                                  <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all duration-500 scale-75 group-hover:scale-100">
-                                      <div className="h-10 w-10 rounded-full bg-white text-blue-dark flex items-center justify-center shadow-xl">
-                                          <Play fill="currentColor" size={16} className="mr-0.5" />
-                                      </div>
-                                  </div>
-                                )}
-
-                                {!hasAccess(item.level, item.isFree) && (
-                                  <div className="absolute inset-0 bg-blue-dark/60 backdrop-blur-[2px] flex items-center justify-center">
-                                    <Lock size={18} className="text-gold-brand" />
-                                  </div>
-                                )}
-                              </div>
+                                <LessonMiniature
+                                  item={item}
+                                  isLocked={!itemAccessible}
+                                  variant="row"
+                                  showTypeBadge={false}
+                                />
+                              </button>
                               
                               {/* Content Info */}
                               <div className="flex-1 min-w-0 flex flex-col md:flex-row items-center gap-6 w-full">
@@ -422,22 +599,23 @@ export default function Courses() {
 
                                  <div className="shrink-0 w-full md:w-auto">
                                     <button 
-                                      onClick={() => hasAccess(item.level, item.isFree) && setViewerOpened(item)} 
+                                      type="button"
+                                      onClick={() => handleOpenCourseItem(item)} 
                                       className={cn(
-                                        "w-full md:w-[140px] flex items-center justify-center gap-2.5 rounded-[18px] py-3.5 text-[0.8rem] font-black transition-all duration-300",
-                                        hasAccess(item.level, item.isFree) 
+                                        "w-full md:w-[140px] flex items-center justify-center gap-2.5 rounded-[18px] py-3.5 text-[0.8rem] font-black transition-all duration-300 whitespace-nowrap",
+                                        itemAccessible
                                           ? "bg-blue-dark text-white hover:bg-blue-brand shadow-lg hover:shadow-blue-900/20" 
-                                          : "bg-gray-50 text-gray-400 cursor-not-allowed"
+                                          : "bg-amber-50/80 text-blue-dark border border-amber-200/80 hover:bg-gold-brand hover:border-gold-brand"
                                       )}
                                     >
-                                        {hasAccess(item.level, item.isFree) ? (
+                                        {itemAccessible ? (
                                           <>
                                               <Play size={12} fill="currentColor" />
                                               <span>شاهد الآن</span>
                                           </>
                                         ) : (
                                           <>
-                                            <Lock size={12} />
+                                            <Lock size={12} className="text-amber-600" />
                                             <span>محتوى مقفل</span>
                                           </>
                                         )}
@@ -445,7 +623,8 @@ export default function Courses() {
                                  </div>
                               </div>
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                      </div>
                    );
@@ -615,7 +794,44 @@ export default function Courses() {
            </div>
         </div>
       )}
-    </AppShell>
+
+      <LockedLessonModal
+        item={lockedPromptItem}
+        onClose={() => setLockedPromptItem(null)}
+        userRole={
+          userData?.userType === 'parent'
+            ? 'parent'
+            : userData
+              ? 'student'
+              : 'guest'
+        }
+        childName={
+          userData?.userType === 'parent'
+            ? (
+                parentChildrenDocs.find(
+                  (c) => String(c?.level || '') === String(lockedPromptItem?.level || currentLevel)
+                )?.displayName ||
+                parentChildrenDocs[0]?.displayName
+              )
+            : undefined
+        }
+        levelLabel={LEVELS[lockedPromptItem?.level || currentLevel]}
+        ctaLabel={
+          userData?.userType === 'parent' && parentChildrenDocs.length === 0
+            ? 'ربط حساب ابن وتفعيل الاشتراك'
+            : undefined
+        }
+        onSubscribe={() => {
+          if (userData?.userType === 'parent') {
+            navigate(parentChildrenDocs.length > 0 ? '/dashboard?tab=wallet' : '/dashboard?tab=children');
+          } else if (userData) {
+            navigate('/dashboard?tab=wallet');
+          } else {
+            navigate('/pricing');
+          }
+        }}
+      />
+    </>
   );
 }
 

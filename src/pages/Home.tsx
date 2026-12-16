@@ -9,10 +9,11 @@ import MobileStickyBar from '@/src/components/home/MobileStickyBar';
 import Navbar from '@/src/components/layout/Navbar';
 import Footer from '@/src/components/layout/Footer';
 import SEO from '@/src/components/common/SEO';
+import './home-portrait.css';
 
 export default function Home() {
   return (
-    <div className="flex min-h-screen flex-col overflow-x-hidden" dir="rtl">
+    <div className="masar-public-home flex min-h-screen flex-col overflow-x-hidden" dir="rtl">
       <SEO 
         title="أكاديمية مسار التميز | المنصة الأولى لتدريس الرياضيات في تونس"
         description="اصنع تميزك في مادة الرياضيات مع أفضل الأساتذة في تونس. حصص تفاعلية مباشرة عبر الإنترنت، فيديوهات شرح مفصلة، وسلاسل تمارين ومراجعة للمرحلتين الإعدادية والثانوية."

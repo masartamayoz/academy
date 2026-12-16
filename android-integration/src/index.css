@@ -1,0 +1,67 @@
+@import url('https://fonts.googleapis.com/css2?family=Tajawal:wght@300;400;500;700;800;900&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --color-blue-dark: #070e17;
+  --color-blue-mid: #0a1628;
+  --color-blue-sidebar: #0a1628;
+  --color-blue-hover: #152541;
+  --color-blue-brand: #1e3a8a;
+  --color-blue-light: #3b82f6;
+  --color-gold-brand: #f59e0b;
+  --color-gold-light: #fbbf24;
+  
+  --radius-xl: 12px;
+  --radius-2xl: 20px;
+
+  --masar-safe-top: 0px;
+  --masar-safe-right: 0px;
+  --masar-safe-bottom: 0px;
+  --masar-safe-left: 0px;
+}
+
+html.masar-native-android {
+  --masar-safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --masar-safe-right: var(--safe-area-inset-right, env(safe-area-inset-right, 0px));
+  --masar-safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+  --masar-safe-left: var(--safe-area-inset-left, env(safe-area-inset-left, 0px));
+}
+
+@layer base {
+  body {
+    background-color: #f9fafb;
+    color: #1f2937;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  input,
+  select,
+  textarea {
+    color: #0f172a;
+    caret-color: #1e3a8a;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: #94a3b8;
+    opacity: 1;
+  }
+
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  select:-webkit-autofill,
+  textarea:-webkit-autofill {
+    -webkit-text-fill-color: #0f172a;
+    caret-color: #1e3a8a;
+    transition: background-color 5000s ease-in-out 0s;
+  }
+}
+
+* {
+  font-family: 'Tajawal', sans-serif;
+}

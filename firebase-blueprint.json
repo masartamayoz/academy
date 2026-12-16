@@ -28,11 +28,33 @@
       "properties": {
         "title": { "type": "string" },
         "url": { "type": "string" },
+        "thumbnailUrl": { "type": "string" },
         "type": { "type": "string", "enum": ["lesson", "exercise", "assignment", "synthesis"] },
         "level": { "type": "string" },
         "chapter": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" }
       }
+    },
+    "VideoCatalog": {
+      "title": "VideoCatalog",
+      "description": "Metadata-only lesson catalog projection for browsing locked and free content without exposing paid media URLs",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "level": { "type": "string" },
+        "type": { "type": "string", "enum": ["lesson", "exercise", "summer_review", "introductory_session", "assignment", "synthesis"] },
+        "category": { "type": "string" },
+        "chapter": { "type": "string" },
+        "order": { "type": "number" },
+        "isFree": { "type": "boolean" },
+        "thumbnailUrl": { "type": "string" },
+        "hasVideo": { "type": "boolean" },
+        "hasPdf": { "type": "boolean" },
+        "hasSolution": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "level", "type", "isFree"]
     },
     "Receipt": {
       "title": "Receipt",
@@ -185,6 +207,22 @@
       },
       "required": ["parentId", "childId"]
     },
+    "ContentEntitlement": {
+      "title": "ContentEntitlement",
+      "description": "Server/Admin materialized entitlement grants derived from rules, free offers, groups, and parentChildren links",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "levels": { "type": "object" },
+        "childSharedGrants": { "type": "object" },
+        "childSubscribedLevels": { "type": "object" },
+        "childSubscribedGroupByLevel": { "type": "object" },
+        "anyToLevel": { "type": "object" },
+        "byStudentLevel": { "type": "object" },
+        "byGroup": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
     "Contact": {
       "title": "Contact",
       "description": "Contact form messages",
@@ -201,6 +239,7 @@
   "firestore": {
     "/users/{userId}": { "schema": "User", "description": "Student/Parent/Teacher profiles" },
     "/videos/{videoId}": { "schema": "Video", "description": "Educational content" },
+    "/videoCatalog/{videoId}": { "schema": "VideoCatalog", "description": "Metadata-only lesson catalog projection without media URLs" },
     "/receipts/{receiptId}": { "schema": "Receipt", "description": "Payment proofs" },
     "/groups/{groupId}": { "schema": "Group", "description": "Classroom groups" },
     "/attendance/{attendanceId}": { "schema": "Attendance", "description": "Attendance logs" },
@@ -210,6 +249,7 @@
     "/messages/{messageId}": { "schema": "Message", "description": "System messages/notifications" },
     "/contentAccessRules/{ruleId}": { "schema": "ContentAccessRule", "description": "Level or user access overrides" },
     "/freeOfferRules/{ruleId}": { "schema": "FreeOfferRule", "description": "Rules for converting platform offers into free offers" },
+    "/contentEntitlements/{grantId}": { "schema": "ContentEntitlement", "description": "Server/Admin materialized entitlement grants for Firestore rules" },
     "/parentChildren/{linkId}": { "schema": "ParentChild", "description": "Parent child relationship links" },
     "/contacts/{contactId}": { "schema": "Contact", "description": "Contact inquiries" }
   }

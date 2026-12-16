@@ -17,14 +17,16 @@ import {
   ChevronDown,
   HelpCircle
 } from 'lucide-react';
-import { db } from '@/src/lib/firebase';
+import { db, OperationType, reportFirestoreListenerError } from '@/src/lib/firebase';
 import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
 import { cn } from '@/src/lib/utils';
+import { ACADEMY_CONTACT, buildWhatsAppUrl } from '@/src/constants/contact';
 
 export default function Contact() {
   const [selectedSubject, setSelectedSubject] = useState('استفسار عن الاشتراك');
   const [loading, setLoading] = useState(false);
-  const [submitted, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const [submitError, setSubmitError] = useState('');
   const [openFaq, setOpenFaq] = useState<number | null>(null);
 
   const [formData, setFormData] = useState({
@@ -37,16 +39,17 @@ export default function Contact() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
+    setSubmitError('');
     try {
       await addDoc(collection(db, 'contacts'), {
         ...formData,
         subject: selectedSubject,
         createdAt: serverTimestamp()
       });
-      setSubmitting(true);
+      setSubmitted(true);
     } catch (err) {
-      console.error(err);
-      alert('حدث خطأ أثناء الإرسال. يرجى المحاولة لاحقاً.');
+      const classified = reportFirestoreListenerError(err, OperationType.CREATE, 'contacts');
+      setSubmitError(classified.userMessage || 'حدث خطأ أثناء الإرسال. يرجى التحقق من البيانات والمحاولة لاحقاً.');
     } finally {
       setLoading(false);
     }
@@ -104,13 +107,13 @@ export default function Contact() {
             
             {/* Info Cards */}
             <div className="lg:col-span-5 space-y-4">
-              <a href="https://wa.me/21698346706" target="_blank" className="flex items-center gap-5 p-6 rounded-2xl bg-gradient-to-br from-emerald-600 to-emerald-500 text-white shadow-xl hover:shadow-emerald-500/30 transition-all hover:-translate-y-1">
+              <a href={buildWhatsAppUrl()} target="_blank" rel="noopener noreferrer" className="flex items-center gap-5 p-6 rounded-2xl bg-gradient-to-br from-emerald-600 to-emerald-500 text-white shadow-xl hover:shadow-emerald-500/30 transition-all hover:-translate-y-1">
                  <div className="w-14 h-14 bg-white/20 rounded-2xl flex items-center justify-center shrink-0">
                     <MessageSquare size={28} />
                  </div>
                  <div>
                     <h4 className="font-bold text-[0.85rem] text-emerald-50 opacity-80 mb-0.5">واتساب — الأسرع</h4>
-                    <p className="text-xl font-black" dir="ltr">+216 98 346 706</p>
+                    <p className="text-xl font-black" dir="ltr">{ACADEMY_CONTACT.whatsapp.internationalDisplay}</p>
                  </div>
               </a>
 
@@ -203,6 +206,12 @@ export default function Contact() {
                      <textarea required value={formData.message} onChange={e => setFormData({...formData, message: e.target.value})} className="w-full h-32 rounded-xl border border-gray-200 bg-gray-50 p-4 italic outline-none focus:border-blue-light focus:bg-white resize-none" placeholder="اكتب رسالتك هنا..."></textarea>
                   </div>
                   
+                  {submitError && (
+                    <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-bold text-red-700">
+                      {submitError}
+                    </div>
+                  )}
+
                   <button 
                     disabled={loading}
                     className="w-full mt-4 flex items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-blue-light to-blue-brand py-4 font-black text-white text-lg shadow-xl shadow-blue-500/25 hover:-translate-y-1 transition-all disabled:opacity-50"

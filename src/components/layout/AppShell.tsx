@@ -1,8 +1,15 @@
-import React, { useState, useEffect } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { auth, db } from '@/src/lib/firebase';
+import React, { useState, useEffect, useRef } from 'react';
+import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { auth, db, OperationType, reportFirestoreListenerError } from '@/src/lib/firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { doc, getDoc, updateDoc, setDoc, query, collection, where, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, updateDoc, query, collection, where, onSnapshot } from 'firebase/firestore';
+import { resolveUserRole, syncCustomClaimsSilently } from '@/src/lib/authRole';
+import {
+  clearOtherUserCaches,
+  isOfflineBrowserError,
+  readCachedUserProfile,
+  writeCachedUserProfile,
+} from '@/src/lib/mobileAuthBridge';
 import Sidebar from './Sidebar';
 import Navbar from './Navbar';
 import { Loader2, Menu, Search, Bell, Wallet, Trophy, User as UserIcon, LayoutDashboard, BookOpen } from 'lucide-react';
@@ -10,13 +17,14 @@ import { cn } from '@/src/lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
 
 interface AppShellProps {
-  children: React.ReactNode;
+  children?: React.ReactNode;
   title?: string;
   description?: string;
 }
 
-export default function AppShell({ children, title, description }: AppShellProps) {
+export default function AppShell({ children }: AppShellProps) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [user, setUser] = useState<User | null>(null);
   const [userData, setUserData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -25,71 +33,216 @@ export default function AppShell({ children, title, description }: AppShellProps
   const [notifications, setNotifications] = useState<any[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [showNotifications, setShowNotifications] = useState(false);
+  const lastUidRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (authUser) => {
-      if (!authUser) {
-        navigate('/auth');
-        return;
-      }
-      setUser(authUser);
-      try {
-        let snap = await getDoc(doc(db, 'users', authUser.uid));
-        const isAdminEmail = authUser.email === 'masartamayoz@gmail.com' || authUser.email === 'academy.masartamayoz@gmail.com';
-        
-        if (!snap.exists() && isAdminEmail) {
-          // Auto create user admin document if it doesn't exist
-          const adminData = {
-            firstName: 'المشرف',
-            lastName: 'العام',
-            email: authUser.email,
-            userType: 'admin',
-            subscriptionStatus: 'active',
-            createdAt: new Date()
-          };
-          await setDoc(doc(db, 'users', authUser.uid), adminData);
-          snap = await getDoc(doc(db, 'users', authUser.uid));
-        }
+    let disposed = false;
 
-        if (snap.exists()) {
-          const data = snap.data();
-          if (isAdminEmail && data.userType !== 'admin') {
-             data.userType = 'admin';
-             await updateDoc(doc(db, 'users', authUser.uid), {
-                userType: 'admin'
-             });
+    const hydrateShellSession = async (authUser: User) => {
+      if (disposed) return;
+
+      if (lastUidRef.current && lastUidRef.current !== authUser.uid) {
+        setUserData(null);
+      }
+      lastUidRef.current = authUser.uid;
+      setUser(authUser);
+      clearOtherUserCaches(authUser.uid);
+
+      const cachedProfile = readCachedUserProfile(authUser.uid);
+      if (cachedProfile) {
+        const cachedRole = await resolveUserRole(authUser, cachedProfile);
+        if (!disposed) {
+          setUserData({ ...cachedProfile, userType: cachedRole });
+          setLoading(false);
+        }
+      }
+
+      try {
+        await syncCustomClaimsSilently(authUser);
+        if (disposed || auth.currentUser?.uid !== authUser.uid) return;
+        const userDocRef = doc(db, 'users', authUser.uid);
+        let snap = await getDoc(userDocRef);
+        if (disposed || auth.currentUser?.uid !== authUser.uid) return;
+
+        if (Boolean(snap.metadata?.fromCache) && !snap.exists() && navigator.onLine !== false) {
+          try {
+            snap = await getDocFromServer(userDocRef);
+          } catch (serverErr) {
+            if (isOfflineBrowserError(serverErr)) {
+              return;
+            }
+            throw serverErr;
           }
-          // Check for subscription expiry
-          if ((data.userType === 'student' || data.userType === 'parent') && data.subscriptionExpiry && data.subscriptionStatus === 'active') {
-             const expiry = new Date(data.subscriptionExpiry);
-             if (expiry < new Date()) {
-                data.subscriptionStatus = 'inactive';
-                // Trigger a firestore update as well to keep it consistent
-                await updateDoc(doc(db, 'users', authUser.uid), {
-                   subscriptionStatus: 'inactive'
-                });
-             }
+        }
+        if (disposed || auth.currentUser?.uid !== authUser.uid) return;
+
+        const snapExists = snap.exists();
+        const rawDoc = snap.data();
+        const isFromCacheOnly = Boolean(snap.metadata?.fromCache);
+        const resolvedRole = await resolveUserRole(
+          authUser,
+          snapExists && rawDoc ? rawDoc : cachedProfile
+        );
+        if (disposed || auth.currentUser?.uid !== authUser.uid) return;
+
+        if (snapExists && rawDoc) {
+          const data: Record<string, any> = { ...rawDoc, userType: resolvedRole };
+          // Check for subscription expiry (rules permit owner downgrade-only to inactive)
+          if ((resolvedRole === 'student' || resolvedRole === 'parent') && data.subscriptionExpiry && data.subscriptionStatus === 'active') {
+            const expiry = new Date(data.subscriptionExpiry);
+            if (expiry < new Date()) {
+              data.subscriptionStatus = 'inactive';
+              updateDoc(userDocRef, {
+                subscriptionStatus: 'inactive'
+              }).catch(() => {});
+            }
           }
-          setUserData(data);
+          if (!disposed) setUserData(data);
+          writeCachedUserProfile(authUser.uid, rawDoc);
+        } else if (resolvedRole === 'admin') {
+          if (!disposed) {
+            setUserData({
+              firstName: 'المشرف',
+              lastName: 'العام',
+              email: authUser.email,
+              userType: 'admin',
+              subscriptionStatus: 'active',
+            });
+          }
+        } else if (isFromCacheOnly || navigator.onLine === false) {
+          // Offline or cache-only miss: preserve cached profile if any and wait for reconnect
+          if (cachedProfile && !disposed) {
+            setUserData({ ...cachedProfile, userType: resolvedRole });
+          }
         } else {
           navigate('/auth#register');
         }
       } catch (err) {
-        console.error(err);
+        if (disposed || auth.currentUser?.uid !== authUser.uid) return;
+        reportFirestoreListenerError(err, OperationType.GET, `users/${authUser.uid}`);
+        if (cachedProfile && !disposed) {
+          const fallbackRole = await resolveUserRole(authUser, cachedProfile);
+          setUserData({ ...cachedProfile, userType: fallbackRole });
+        }
       } finally {
-        setLoading(false);
+        if (!disposed) setLoading(false);
       }
+    };
+
+    const ALLOWED_PROFILE_SYNC_KEYS = new Set([
+      'firstName',
+      'lastName',
+      'displayName',
+      'birthDate',
+      'wilaya',
+      'moughataa',
+      'school',
+      'address',
+      'parentFirstName',
+      'parentLastName',
+      'parentName',
+      'subject',
+      'level',
+    ]);
+
+    const handleProfileUpdated = (event: Event) => {
+      if (disposed) return;
+      const detail = (event as CustomEvent<{ uid?: unknown; fields?: unknown }>).detail;
+      const current = auth.currentUser;
+      if (
+        !current ||
+        !detail ||
+        typeof detail !== 'object' ||
+        detail.uid !== current.uid ||
+        lastUidRef.current !== current.uid ||
+        !detail.fields ||
+        typeof detail.fields !== 'object'
+      ) {
+        return;
+      }
+
+      const sanitizedFields: Record<string, string> = {};
+      for (const [key, value] of Object.entries(detail.fields as Record<string, unknown>)) {
+        if (ALLOWED_PROFILE_SYNC_KEYS.has(key) && typeof value === 'string' && value.length <= 250) {
+          sanitizedFields[key] = value;
+        }
+      }
+
+      if (Object.keys(sanitizedFields).length === 0) {
+        return;
+      }
+
+      setUser(current);
+      setUserData((prev: any) => {
+        if (!prev) return prev;
+        const next = {
+          ...prev,
+          ...sanitizedFields,
+          userType: prev.userType,
+          subscriptionStatus: prev.subscriptionStatus,
+          subscriptionExpiry: prev.subscriptionExpiry,
+          group: prev.group,
+          plan: prev.plan,
+          planId: prev.planId,
+          currentPlan: prev.currentPlan,
+          phone: prev.phone,
+          email: prev.email,
+          uid: prev.uid,
+        };
+        writeCachedUserProfile(current.uid, next);
+        return next;
+      });
+    };
+
+    const handleReconnect = () => {
+      const current = auth.currentUser;
+      if (current) {
+        void hydrateShellSession(current);
+      }
+    };
+
+    window.addEventListener('online', handleReconnect);
+    window.addEventListener('masar:network-online', handleReconnect);
+    window.addEventListener('masar:profile-updated', handleProfileUpdated);
+
+    const unsubscribe = onAuthStateChanged(auth, async (authUser) => {
+      if (!authUser) {
+        lastUidRef.current = null;
+        setUser(null);
+        setUserData(null);
+        setLoading(false);
+        navigate('/auth');
+        return;
+      }
+      await hydrateShellSession(authUser);
     });
-    return () => unsubscribe();
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('online', handleReconnect);
+      window.removeEventListener('masar:network-online', handleReconnect);
+      window.removeEventListener('masar:profile-updated', handleProfileUpdated);
+      unsubscribe();
+    };
   }, [navigate]);
 
+  const activeUserUid = user?.uid || '';
+
   useEffect(() => {
-    if (!user) return;
+    if (!activeUserUid) {
+      setNotifications([]);
+      setUnreadCount(0);
+      return;
+    }
+
+    let disposed = false;
+    const isCallbackCurrent = () => !disposed && (auth.currentUser?.uid || '') === activeUserUid;
     const q = query(
       collection(db, 'messages'),
-      where('recipientId', '==', user.uid)
+      where('recipientId', '==', activeUserUid)
     );
     const unsubscribe = onSnapshot(q, (snapshot) => {
+      if (!isCallbackCurrent()) return;
       const msgs: any[] = [];
       let unread = 0;
       snapshot.forEach((doc) => {
@@ -108,35 +261,41 @@ export default function AppShell({ children, title, description }: AppShellProps
       setNotifications(msgs);
       setUnreadCount(unread);
     }, (error) => {
-      console.error("Notifications listener failure:", error);
+      if (!isCallbackCurrent()) return;
+      reportFirestoreListenerError(error, OperationType.LIST, 'messages');
     });
-    return () => unsubscribe();
-  }, [user]);
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [activeUserUid]);
 
   const handleMarkAsRead = async (msgId: string) => {
+    if (!auth.currentUser?.uid) return;
     try {
       await updateDoc(doc(db, 'messages', msgId), {
         isRead: true
       });
     } catch (err) {
-      console.error(err);
+      reportFirestoreListenerError(err, OperationType.UPDATE, `messages/${msgId}`);
     }
   };
 
   const handleMarkAllAsRead = async () => {
+    if (!auth.currentUser?.uid) return;
     try {
       const promises = notifications
         .filter(n => !n.isRead)
         .map(n => updateDoc(doc(db, 'messages', n.id), { isRead: true }));
       await Promise.all(promises);
     } catch (err) {
-      console.error(err);
+      reportFirestoreListenerError(err, OperationType.UPDATE, 'messages');
     }
   };
 
   if (loading) {
     return (
-      <div className="flex h-screen items-center justify-center bg-blue-dark">
+      <div className="flex min-h-[100dvh] items-center justify-center bg-blue-dark pt-[var(--masar-safe-top)] pb-[var(--masar-safe-bottom)]">
         <div className="text-center">
           <Loader2 className="mx-auto h-12 w-12 animate-spin text-gold-brand" />
           <p className="mt-4 font-Tajawal text-white/70 tracking-widest text-xs uppercase font-black">جاري تحضير القاعة...</p>
@@ -146,7 +305,7 @@ export default function AppShell({ children, title, description }: AppShellProps
   }
 
   return (
-    <div className="flex h-screen bg-[#F8FAFC]" dir="rtl">
+    <div className="flex min-h-[100dvh] lg:h-[100dvh] bg-[#F8FAFC]" dir="rtl">
       <Sidebar 
         user={user} 
         userData={userData} 
@@ -158,7 +317,7 @@ export default function AppShell({ children, title, description }: AppShellProps
       
       <div className="flex flex-1 flex-col overflow-hidden">
         {/* Modern Header Inspired by Taki Academy */}
-        <header className="sticky top-0 z-50 flex items-center justify-between border-b border-gray-100 bg-white/80 p-3 px-6 backdrop-blur-md">
+        <header className="sticky top-0 z-50 flex items-center justify-between border-b border-gray-100 bg-white/80 pt-[calc(0.75rem+var(--masar-safe-top))] pb-3 px-4 sm:px-6 backdrop-blur-md">
            <div className="flex items-center gap-4 flex-1">
               <button 
                 onClick={() => setSidebarOpen(true)}
@@ -289,21 +448,21 @@ export default function AppShell({ children, title, description }: AppShellProps
            </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto font-Tajawal bg-[#F8FAFC] pb-24 lg:pb-0">
-          {children}
+        <main className="flex-1 overflow-y-auto font-Tajawal bg-[#F8FAFC] pb-[calc(6rem+var(--masar-safe-bottom))] lg:pb-0">
+          {children ?? <Outlet />}
         </main>
 
         {/* Mobile Bottom Navigation Bar */}
-        <nav className="fixed bottom-0 left-0 right-0 z-50 flex items-center justify-around border-t border-gray-100 bg-white/95 p-3 backdrop-blur-md lg:hidden">
+        <nav className="fixed bottom-0 left-0 right-0 z-50 flex items-center justify-around border-t border-gray-100 bg-white/95 pt-2.5 px-3 pb-[calc(0.75rem+var(--masar-safe-bottom))] backdrop-blur-md lg:hidden">
            {[
              { id: 'overview', icon: LayoutDashboard, label: 'لوحة التحكم', href: '/dashboard' },
              { id: 'courses', icon: BookOpen, label: 'دروسي', href: '/courses' },
              { id: 'wallet', icon: Wallet, label: 'المحفظة', href: '/dashboard?tab=wallet' },
              { id: 'profile', icon: UserIcon, label: 'حسابي', href: '/profile' }
            ].map((item) => {
-             const searchTab = new URLSearchParams(window.location.search).get('tab') || 'overview';
-             const isActive = window.location.pathname === item.href || 
-                             (window.location.pathname === '/dashboard' && searchTab === item.id);
+             const searchTab = new URLSearchParams(location.search).get('tab') || 'overview';
+             const isActive = location.pathname === item.href || 
+                             (location.pathname === '/dashboard' && searchTab === item.id);
 
              return (
                <Link 
