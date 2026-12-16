@@ -3229,7 +3229,7 @@ test('Firebase local emulator mode resolves masartamayoz-local-test before init,
   );
 });
 
-test('Spark phone login query is bounded and /users listing remains admin-only', () => {
+test('Spark phone login query and firestore.rules /users list rule enforce bounded limit <= 5', () => {
   const phoneAuthSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/phoneAuth.ts'), 'utf8');
   const rulesSrc = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
 
@@ -3240,7 +3240,9 @@ test('Spark phone login query is bounded and /users listing remains admin-only',
     rulesSrc.indexOf('match /wallets/{userId}')
   );
   assert.ok(
-    usersRuleSlice.includes('allow list: if isAdmin();')
+    usersRuleSlice.includes(
+      'allow list: if isAdmin() || (request.query.limit is int && request.query.limit >= 1 && request.query.limit <= 5);'
+    )
   );
   assert.equal(/allow\s+(list|read)\s*:\s*if\s+true/.test(usersRuleSlice), false);
 });

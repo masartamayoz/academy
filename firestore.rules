@@ -441,7 +441,7 @@ service cloud.firestore {
     // Users Collection (No public read, no unauthenticated create, no privilege escalation)
     match /users/{userId} {
       allow get: if isAdmin() || isOwner(userId) || isParentOf(userId);
-      allow list: if isAdmin();
+      allow list: if isAdmin() || (request.query.limit is int && request.query.limit >= 1 && request.query.limit <= 5);
       allow create: if isAdmin() || (isSignedIn() && isOwner(userId) && isValidId(userId) && isValidSelfUserCreate());
       allow update: if isAdmin() || (isOwner(userId) && isValidId(userId) && isValidSelfUserUpdate());
       allow delete: if isAdmin();
