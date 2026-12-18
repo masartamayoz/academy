@@ -834,3 +834,183 @@ export async function reauthenticateAndChangePassword(params: {
   return { cleanedLegacyPasswordField };
 }
 
+export interface AccountConflictUserRecord {
+  id?: string;
+  uid?: string;
+  email?: unknown;
+  phone?: unknown;
+  phoneKey?: unknown;
+}
+
+export interface AccountConflictResult {
+  emailExists: boolean;
+  phoneExists: boolean;
+  errorMessage: string | null;
+}
+
+export function buildAccountConflictErrorMessage(
+  emailExists: boolean,
+  phoneExists: boolean
+): string | null {
+  if (emailExists && phoneExists) {
+    return 'البريد الإلكتروني ورقم الهاتف مسجّلان مسبقاً لحساب آخر. يجب استعمال بريد إلكتروني ورقم هاتف واحد لكل حساب، يرجى تسجيل الدخول أو استخدام بيانات أخرى.';
+  }
+  if (phoneExists) {
+    return 'رقم الهاتف مسجّل مسبقاً لحساب آخر. يجب استعمال رقم هاتف واحد لكل حساب، يرجى تسجيل الدخول أو استخدام رقم هاتف آخر.';
+  }
+  if (emailExists) {
+    return 'البريد الإلكتروني مسجّل مسبقاً لحساب آخر. يجب استعمال بريد إلكتروني واحد لكل حساب، يرجى تسجيل الدخول أو استخدام بريد إلكتروني آخر.';
+  }
+  return null;
+}
+
+/**
+ * Checks whether an email address and/or phone number is already associated with
+ * another account in memory or Firestore `users` (bounded with `limit(5)` to stay
+ * compliant with Spark-tier security rules).
+ */
+export async function findAccountUniquenessConflicts(params: {
+  db?: Firestore | null;
+  email?: string;
+  phone?: string;
+  countryDialCode?: string;
+  excludeUid?: string;
+  inMemoryUsers?: AccountConflictUserRecord[];
+  fetchIdsByEmailFn?: (emailVariants: string[]) => Promise<string[]>;
+  fetchIdsByPhoneFn?: (phoneVariants: string[]) => Promise<string[]>;
+}): Promise<AccountConflictResult> {
+  const {
+    db = null,
+    email = '',
+    phone = '',
+    countryDialCode = '+216',
+    excludeUid = '',
+    inMemoryUsers = [],
+    fetchIdsByEmailFn,
+    fetchIdsByPhoneFn,
+  } = params;
+
+  const trimmedEmail = String(email || '').trim();
+  const emailLower = trimmedEmail.toLowerCase();
+  const shouldCheckEmail = Boolean(trimmedEmail && !isInternalAuthEmailAddress(trimmedEmail));
+  const emailVariants = shouldCheckEmail
+    ? Array.from(new Set([trimmedEmail, emailLower]))
+    : [];
+
+  const rawPhone = String(phone || '').trim();
+  const canonicalPhone = rawPhone ? normalizePhoneClient(rawPhone, countryDialCode) : '';
+  const phoneVariants = rawPhone ? buildClientPhoneVariants(rawPhone, countryDialCode) : [];
+  const phoneDigits = canonicalPhone
+    ? canonicalPhone.replace(/[^\d]/g, '')
+    : rawPhone.replace(/[^\d]/g, '');
+
+  let emailExists = false;
+  let phoneExists = false;
+
+  for (const u of inMemoryUsers) {
+    const docId = String(u.id || u.uid || '');
+    if (excludeUid && docId === excludeUid) continue;
+
+    if (shouldCheckEmail && !emailExists) {
+      const uEmail = typeof u.email === 'string' ? u.email.trim().toLowerCase() : '';
+      if (uEmail && uEmail === emailLower) {
+        emailExists = true;
+      }
+    }
+
+    if (rawPhone && !phoneExists) {
+      const uPhoneRaw = typeof u.phone === 'string' ? u.phone.trim() : '';
+      const uPhoneCanonical = uPhoneRaw ? normalizePhoneClient(uPhoneRaw, countryDialCode) : '';
+      const uPhoneKey =
+        typeof u.phoneKey === 'string' && u.phoneKey.trim()
+          ? u.phoneKey.trim()
+          : uPhoneCanonical.replace(/[^\d]/g, '');
+
+      if (
+        (canonicalPhone && uPhoneCanonical === canonicalPhone) ||
+        (phoneDigits && uPhoneKey && uPhoneKey === phoneDigits) ||
+        (uPhoneRaw && phoneVariants.includes(uPhoneRaw))
+      ) {
+        phoneExists = true;
+      }
+    }
+
+    if ((!shouldCheckEmail || emailExists) && (!rawPhone || phoneExists)) {
+      break;
+    }
+  }
+
+  const runEmailLookup = async (): Promise<boolean> => {
+    if (!shouldCheckEmail || emailExists) return emailExists;
+    const lookupFn =
+      fetchIdsByEmailFn ||
+      (db
+        ? async (variants: string[]) => {
+            const snap = await getDocs(
+              query(collection(db, 'users'), where('email', 'in', variants), limit(5))
+            );
+            return snap.docs.map((d) => d.id);
+          }
+        : null);
+    if (!lookupFn) return false;
+    try {
+      const ids = await lookupFn(emailVariants);
+      return ids.some((id) => !excludeUid || id !== excludeUid);
+    } catch (err: unknown) {
+      const code = String((err as { code?: unknown })?.code || '').toLowerCase();
+      const msg = String((err as { message?: unknown })?.message || '').toLowerCase();
+      if (
+        code.includes('permission-denied') ||
+        msg.includes('missing or insufficient permissions')
+      ) {
+        return false;
+      }
+      throw err;
+    }
+  };
+
+  const runPhoneLookup = async (): Promise<boolean> => {
+    if (phoneVariants.length === 0 || phoneExists) return phoneExists;
+    const lookupFn =
+      fetchIdsByPhoneFn ||
+      (db
+        ? async (variants: string[]) => {
+            const snap = await getDocs(
+              query(collection(db, 'users'), where('phone', 'in', variants), limit(5))
+            );
+            return snap.docs.map((d) => d.id);
+          }
+        : null);
+    if (!lookupFn) return false;
+    try {
+      const ids = await lookupFn(phoneVariants);
+      return ids.some((id) => !excludeUid || id !== excludeUid);
+    } catch (err: unknown) {
+      const code = String((err as { code?: unknown })?.code || '').toLowerCase();
+      const msg = String((err as { message?: unknown })?.message || '').toLowerCase();
+      if (
+        code.includes('permission-denied') ||
+        msg.includes('missing or insufficient permissions')
+      ) {
+        return false;
+      }
+      throw err;
+    }
+  };
+
+  const [emailMatched, phoneMatched] = await Promise.all([
+    runEmailLookup(),
+    runPhoneLookup(),
+  ]);
+
+  emailExists = emailMatched;
+  phoneExists = phoneMatched;
+
+  return {
+    emailExists,
+    phoneExists,
+    errorMessage: buildAccountConflictErrorMessage(emailExists, phoneExists),
+  };
+}
+
+

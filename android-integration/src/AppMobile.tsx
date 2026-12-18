@@ -16,6 +16,8 @@ import Profile from '@shared/pages/Profile';
 import About from '@shared/pages/About';
 import Contact from '@shared/pages/Contact';
 import Pricing from '@shared/pages/Pricing';
+import AppShell from '@shared/components/layout/AppShell';
+import FloatingContactDock from '@shared/components/common/FloatingContactDock';
 
 export default function AppMobile() {
   const navigate = useNavigate();
@@ -142,13 +144,16 @@ export default function AppMobile() {
       <Routes>
         <Route path="/" element={<Home />} />
         <Route path="/auth" element={<Auth />} />
-        <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/courses" element={<Courses />} />
-        <Route path="/profile" element={<Profile />} />
+        <Route element={<AppShell />}>
+          <Route path="/dashboard" element={<Dashboard />} />
+          <Route path="/courses" element={<Courses />} />
+          <Route path="/profile" element={<Profile />} />
+        </Route>
         <Route path="/about" element={<About />} />
         <Route path="/contact" element={<Contact />} />
         <Route path="/pricing" element={<Pricing />} />
       </Routes>
+      <FloatingContactDock />
     </div>
   );
 }

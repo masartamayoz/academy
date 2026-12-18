@@ -3,7 +3,6 @@ import { Link } from 'react-router-dom';
 import { LogIn, Tags, User } from 'lucide-react';
 import { auth } from '@/src/lib/firebase';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import WhatsAppButton from '@/src/components/common/WhatsAppButton';
 
 export default function MobileStickyBar() {
   const [user, setUser] = useState<FirebaseUser | null>(null);
@@ -68,7 +67,6 @@ export default function MobileStickyBar() {
             </a>
           </>
         )}
-        <WhatsAppButton variant="compact" />
       </div>
     </div>
   );

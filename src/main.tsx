@@ -1,6 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import { createBrowserRouter, RouterProvider } from 'react-router-dom';
+import { createBrowserRouter, Outlet, RouterProvider } from 'react-router-dom';
 import { Toaster } from 'sonner';
 import './index.css';
 
@@ -13,21 +13,36 @@ import About from './pages/About';
 import Contact from './pages/Contact';
 import Pricing from './pages/Pricing';
 import AppShell from './components/layout/AppShell';
+import FloatingContactDock from './components/common/FloatingContactDock';
+
+function RootLayout() {
+  return (
+    <>
+      <Outlet />
+      <FloatingContactDock />
+    </>
+  );
+}
 
 const router = createBrowserRouter([
-  { path: '/', element: <Home /> },
-  { path: '/auth', element: <Auth /> },
   {
-    element: <AppShell />,
+    element: <RootLayout />,
     children: [
-      { path: '/dashboard', element: <Dashboard /> },
-      { path: '/courses', element: <Courses /> },
-      { path: '/profile', element: <Profile /> },
+      { path: '/', element: <Home /> },
+      { path: '/auth', element: <Auth /> },
+      {
+        element: <AppShell />,
+        children: [
+          { path: '/dashboard', element: <Dashboard /> },
+          { path: '/courses', element: <Courses /> },
+          { path: '/profile', element: <Profile /> },
+        ],
+      },
+      { path: '/about', element: <About /> },
+      { path: '/contact', element: <Contact /> },
+      { path: '/pricing', element: <Pricing /> },
     ],
   },
-  { path: '/about', element: <About /> },
-  { path: '/contact', element: <Contact /> },
-  { path: '/pricing', element: <Pricing /> },
 ]);
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

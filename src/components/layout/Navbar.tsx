@@ -6,7 +6,6 @@ import { signOutSession } from '@/src/lib/mobileAuthBridge';
 import { Menu, X, User as UserIcon, LogOut, LayoutDashboard, BookOpen, UserCircle, LogIn, UserPlus } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import BrandLogo from '@/src/components/common/BrandLogo';
-import WhatsAppButton from '@/src/components/common/WhatsAppButton';
 
 export default function Navbar() {
   const [user, setUser] = useState<User | null>(null);
@@ -71,8 +70,6 @@ export default function Navbar() {
           </nav>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <WhatsAppButton variant="header" />
-
             {!user ? (
               <>
                 <div className="hidden items-center gap-2 sm:flex">
@@ -167,11 +164,6 @@ export default function Navbar() {
           </div>
 
           <div className="pt-6 pb-6 border-t border-white/15 space-y-3">
-            <WhatsAppButton
-              variant="full"
-              className="w-full justify-center"
-              onClick={() => setIsMenuOpen(false)}
-            />
             {!user ? (
               <div className="rounded-2xl bg-gradient-to-br from-white/10 to-white/5 p-4 border border-white/20 space-y-3">
                 <div>

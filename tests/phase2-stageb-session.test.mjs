@@ -344,9 +344,9 @@ test('Android Safe Area, StatusBar, SystemBars, and WhatsApp UI placement audit'
     assert.ok(css.includes('env(safe-area-inset-bottom, 0px)'));
   }
 
-  assert.ok(navbarSrc.includes('WhatsAppButton'));
+  assert.equal(navbarSrc.includes('WhatsAppButton'), false);
   assert.ok(navbarSrc.includes('var(--masar-safe-top)'));
-  assert.ok(mobileBarSrc.includes('WhatsAppButton'));
+  assert.equal(mobileBarSrc.includes('WhatsAppButton'), false);
   assert.ok(mobileBarSrc.includes('var(--masar-safe-bottom)'));
   assert.ok(footerSrc.includes('WhatsAppButton'));
   assert.ok(footerSrc.includes('var(--masar-safe-bottom)'));
@@ -364,8 +364,12 @@ test('FloatingContactDock provides floating WhatsApp and Messenger icons with in
     'utf8'
   );
   const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(root, 'src/main.tsx'), 'utf8');
+  const mobileSrc = fs.readFileSync(path.join(root, 'android-integration/src/AppMobile.tsx'), 'utf8');
 
   assert.ok(appSrc.includes('<FloatingContactDock />'));
+  assert.ok(mainSrc.includes('<FloatingContactDock />'));
+  assert.ok(mobileSrc.includes('<FloatingContactDock />'));
   assert.ok(dockSrc.includes('buildWhatsAppUrl()'));
   assert.ok(dockSrc.includes('ACADEMY_CONTACT.messenger.url'));
   assert.ok(dockSrc.includes('تواصل معنا عبر واتساب'));

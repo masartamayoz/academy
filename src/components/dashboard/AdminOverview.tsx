@@ -15,6 +15,7 @@ import {
   mirrorYouTubeThumbnailToCloudinary,
 } from '@/src/lib/cloudinaryService';
 import { normalizePhoneClient, buildClientPhoneVariants, isInternalAuthEmailAddress } from '@/src/lib/phoneUtils';
+import { findAccountUniquenessConflicts } from '@/src/lib/phoneAuth';
 import { syncContentEntitlements, syncContentEntitlementsWithRetry } from '@/src/lib/entitlements';
 import {
   syncVideoCatalogEntry,
@@ -547,8 +548,14 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
     
     const unsubUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
       if (!isCallbackCurrent()) return;
+      const seenIds = new Set<string>();
       const users: any[] = [];
-      snapshot.forEach(d => users.push({ id: d.id, ...d.data() }));
+      snapshot.forEach(d => {
+        if (!seenIds.has(d.id)) {
+          seenIds.add(d.id);
+          users.push({ id: d.id, ...d.data() });
+        }
+      });
       setData(prev => ({ ...prev, users }));
       setStats(prev => ({ 
         ...prev, 
@@ -920,39 +927,17 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
           throw weakErr;
         }
 
-        if (trimmedEmail) {
-          const emailLower = trimmedEmail.toLowerCase();
-          const inMemoryEmailMatch = data.users.some(
-            (u) => typeof u.email === 'string' && u.email.trim().toLowerCase() === emailLower
-          );
-          if (inMemoryEmailMatch) {
-            const dupEmailErr = new Error('هذا البريد الإلكتروني مستخدم بالفعل لحساب آخر') as Error & { code?: string };
-            dupEmailErr.code = 'functions/already-exists';
-            throw dupEmailErr;
-          }
-          const emailVariants = Array.from(new Set([trimmedEmail, emailLower]));
-          const existingEmailSnap = await getDocs(
-            query(collection(db, 'users'), where('email', 'in', emailVariants), limit(1))
-          );
-          if (!existingEmailSnap.empty) {
-            const dupEmailErr = new Error('هذا البريد الإلكتروني مستخدم بالفعل لحساب آخر') as Error & { code?: string };
-            dupEmailErr.code = 'functions/already-exists';
-            throw dupEmailErr;
-          }
-        }
-
-        if (userPhone) {
-          const phoneVariants = buildClientPhoneVariants(rawPhoneInput, adminPhoneCountry.dialCode);
-          if (phoneVariants.length > 0) {
-            const existingPhoneSnap = await getDocs(
-              query(collection(db, 'users'), where('phone', 'in', phoneVariants), limit(1))
-            );
-            if (!existingPhoneSnap.empty) {
-              const dupErr = new Error('رقم الهاتف مسجّل مسبقاً لحساب آخر') as Error & { code?: string };
-              dupErr.code = 'functions/already-exists';
-              throw dupErr;
-            }
-          }
+        const conflicts = await findAccountUniquenessConflicts({
+          db,
+          email: trimmedEmail,
+          phone: userPhone || rawPhoneInput,
+          countryDialCode: adminPhoneCountry.dialCode,
+          inMemoryUsers: data.users,
+        });
+        if (conflicts.errorMessage) {
+          const dupErr = new Error(conflicts.errorMessage) as Error & { code?: string };
+          dupErr.code = 'functions/already-exists';
+          throw dupErr;
         }
 
         let authEmail = trimmedEmail;
@@ -4473,14 +4458,9 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
              <div className="text-center">الإجراءات</div>
           </div>
           <div className="divide-y divide-gray-50 flex-1 min-w-[1100px]">
-            <AnimatePresence mode="popLayout">
               {filteredUsers.length > 0 ? (
                 filteredUsers.map(u => (
-                  <motion.div 
-                    layout
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
+                  <div 
                     key={u.id} 
                     className={cn(
                       "grid grid-cols-[60px_2fr_1fr_1.8fr_1fr_1fr_140px] p-6 items-center hover:bg-blue-50/30 transition-all group",
@@ -4723,7 +4703,7 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                           <Trash2 size={16} />
                         </button>
                      </div>
-                  </motion.div>
+                  </div>
                 ))
               ) : (
                 <div className="flex flex-col items-center justify-center py-32 text-gray-200">
@@ -4734,7 +4714,6 @@ export default function AdminOverview({ activeTab, userData, user }: Props) {
                    <button onClick={() => {setSearchQuery(''); setFilterType('all'); setFilterLevel('all');}} className="mt-4 text-xs font-black text-blue-brand hover:underline">إعادة ضبط الفلاتر</button>
                 </div>
               )}
-            </AnimatePresence>
           </div>
         </div>
       </div>

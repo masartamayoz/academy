@@ -18,6 +18,7 @@ import { isBootstrappedAdminUser, syncCustomClaimsSilently } from '@/src/lib/aut
 import { isInternalAuthEmailAddress, normalizePhoneClient } from '@/src/lib/phoneUtils';
 import {
   authenticateWithPhoneAndPassword,
+  findAccountUniquenessConflicts,
   isCloudFunctionUnavailableError,
 } from '@/src/lib/phoneAuth';
 import {
@@ -336,7 +337,7 @@ export default function Auth() {
       case 'auth/wrong-password':
         return 'كلمة المرور غير صحيحة';
       case 'auth/email-already-in-use':
-        return 'هذا البريد مسجّل مسبقاً — سجّل دخولك';
+        return 'هذا البريد الإلكتروني مسجّل مسبقاً لحساب آخر. يجب استعمال بريد إلكتروني واحد لكل حساب، يرجى تسجيل الدخول أو استخدام بريد إلكتروني آخر.';
       case 'auth/weak-password':
         return 'كلمة المرور ضعيفة — 6 أحرف على الأقل';
       case 'auth/invalid-email':
@@ -458,6 +459,7 @@ export default function Auth() {
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading || registrationInFlightRef.current) return;
     const pending = isGooglePending || !!auth.currentUser;
 
     const cleanFirst = firstName.trim();
@@ -573,6 +575,17 @@ export default function Auth() {
             return;
           }
           if (!existingSnap.exists()) {
+            const conflicts = await findAccountUniquenessConflicts({
+              db,
+              phone: canonicalPhone,
+              countryDialCode: selectedCountry.dialCode,
+              email: resolvedEmail,
+              excludeUid: currentAuthUser.uid,
+            });
+            if (conflicts.errorMessage) {
+              setError(conflicts.errorMessage);
+              return;
+            }
             await currentAuthUser.getIdToken(true);
             await setDoc(userDocRef, {
               uid: currentAuthUser.uid,
@@ -642,6 +655,17 @@ export default function Auth() {
         }
 
         console.warn('registerWithPhoneAndPassword unavailable, using direct Firebase Auth fallback:', fnErr);
+        const conflicts = await findAccountUniquenessConflicts({
+          db,
+          phone: canonicalPhone,
+          countryDialCode: selectedCountry.dialCode,
+          email: trimmedOptionalEmail,
+        });
+        if (conflicts.errorMessage) {
+          setError(conflicts.errorMessage);
+          return;
+        }
+
         const phoneDigits = canonicalPhone.replace(/[^\d]/g, '');
         const resolvedAuthEmail =
           trimmedOptionalEmail || `acct_${phoneDigits}@phone-auth.masartamayoz.internal`;
@@ -650,11 +674,12 @@ export default function Auth() {
         try {
           cred = await createUserWithEmailAndPassword(auth, resolvedAuthEmail, password);
         } catch (authCreateErr: any) {
-          if (
-            !trimmedOptionalEmail &&
-            String(authCreateErr?.code || '').toLowerCase() === 'auth/email-already-in-use'
-          ) {
-            setError('رقم الهاتف مسجّل مسبقاً في المنصة — يمكنك تسجيل الدخول مباشرة أو استخدام رقم آخر.');
+          if (String(authCreateErr?.code || '').toLowerCase() === 'auth/email-already-in-use') {
+            setError(
+              !trimmedOptionalEmail
+                ? 'رقم الهاتف مسجّل مسبقاً لحساب آخر. يجب استعمال رقم هاتف واحد لكل حساب، يرجى تسجيل الدخول أو استخدام رقم هاتف آخر.'
+                : 'البريد الإلكتروني مسجّل مسبقاً لحساب آخر. يجب استعمال بريد إلكتروني واحد لكل حساب، يرجى تسجيل الدخول أو استخدام بريد إلكتروني آخر.'
+            );
             return;
           }
           throw authCreateErr;

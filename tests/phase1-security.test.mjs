@@ -27,6 +27,7 @@ import {
   attemptDirectPhoneAuthCandidates,
   attemptFirestorePhoneUsersLookup,
   authenticateWithPhoneAndPassword,
+  findAccountUniquenessConflicts,
   isCloudFunctionUnavailableError,
   reauthenticateAndChangePassword,
   resolvePhoneLoginEndpoint,
@@ -3246,6 +3247,89 @@ test('Spark phone login query and firestore.rules /users list rule enforce bound
   );
   assert.equal(/allow\s+(list|read)\s*:\s*if\s+true/.test(usersRuleSlice), false);
 });
+
+test('findAccountUniquenessConflicts enforces 1 unique phone and 1 unique email per account', async () => {
+  // 1. Phone conflict only (via variant formatting)
+  const phoneDup = await findAccountUniquenessConflicts({
+    email: 'newuser@example.com',
+    phone: '98 111 222',
+    countryDialCode: '+216',
+    fetchIdsByEmailFn: async () => [],
+    fetchIdsByPhoneFn: async (variants) => {
+      assert.ok(variants.includes('+21698111222'));
+      return ['existing-uid-1'];
+    },
+  });
+  assert.equal(phoneDup.phoneExists, true);
+  assert.equal(phoneDup.emailExists, false);
+  assert.ok(phoneDup.errorMessage?.includes('رقم الهاتف مسجّل مسبقاً'));
+
+  // 2. Email conflict only (case-insensitive via in-memory check)
+  const emailDup = await findAccountUniquenessConflicts({
+    email: 'Student@Example.com',
+    phone: '+21655000111',
+    countryDialCode: '+216',
+    inMemoryUsers: [{ id: 'u-mem-1', email: 'student@example.com', phone: '+21699111222' }],
+    fetchIdsByPhoneFn: async () => [],
+  });
+  assert.equal(emailDup.emailExists, true);
+  assert.equal(emailDup.phoneExists, false);
+  assert.ok(emailDup.errorMessage?.includes('البريد الإلكتروني مسجّل مسبقاً'));
+
+  // 3. Both email and phone duplicated
+  const bothDup = await findAccountUniquenessConflicts({
+    email: 'dup@example.com',
+    phone: '+21622333444',
+    countryDialCode: '+216',
+    fetchIdsByEmailFn: async () => ['u-a'],
+    fetchIdsByPhoneFn: async () => ['u-b'],
+  });
+  assert.equal(bothDup.emailExists, true);
+  assert.equal(bothDup.phoneExists, true);
+  assert.ok(bothDup.errorMessage?.includes('البريد الإلكتروني ورقم الهاتف مسجّلان مسبقاً'));
+
+  // 4. Same excludeUid is ignored (no false self-conflict)
+  const selfOk = await findAccountUniquenessConflicts({
+    email: 'self@example.com',
+    phone: '+21622333444',
+    countryDialCode: '+216',
+    excludeUid: 'self-uid',
+    inMemoryUsers: [{ id: 'self-uid', email: 'self@example.com', phone: '+21622333444' }],
+    fetchIdsByEmailFn: async () => ['self-uid'],
+    fetchIdsByPhoneFn: async () => ['self-uid'],
+  });
+  assert.equal(selfOk.emailExists, false);
+  assert.equal(selfOk.phoneExists, false);
+  assert.equal(selfOk.errorMessage, null);
+
+  // 5. Permission-denied fallback degrades cleanly
+  const permOk = await findAccountUniquenessConflicts({
+    email: 'x@example.com',
+    phone: '+21622333444',
+    fetchIdsByEmailFn: async () => {
+      const err = new Error('Missing or insufficient permissions.');
+      err.code = 'permission-denied';
+      throw err;
+    },
+    fetchIdsByPhoneFn: async () => {
+      const err = new Error('Missing or insufficient permissions.');
+      err.code = 'permission-denied';
+      throw err;
+    },
+  });
+  assert.equal(permOk.errorMessage, null);
+
+  // 6. Verify Auth, ParentOverview, and AdminOverview enforce findAccountUniquenessConflicts
+  const root = process.cwd();
+  const authSrc = fs.readFileSync(path.join(root, 'src/pages/Auth.tsx'), 'utf8');
+  const parentSrc = fs.readFileSync(path.join(root, 'src/components/dashboard/ParentOverview.tsx'), 'utf8');
+  const adminSrc = fs.readFileSync(path.join(root, 'src/components/dashboard/AdminOverview.tsx'), 'utf8');
+
+  assert.ok(authSrc.includes('findAccountUniquenessConflicts'));
+  assert.ok(parentSrc.includes('findAccountUniquenessConflicts'));
+  assert.ok(adminSrc.includes('findAccountUniquenessConflicts'));
+});
+
 
 
 

@@ -2,8 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp, deleteApp } from 'firebase/app';
 import { auth, db, firebaseConfig, functions, OperationType, reportFirestoreListenerError } from '@/src/lib/firebase';
 import { uploadReceiptImage } from '@/src/lib/cloudinaryService';
-import { buildClientPhoneVariants, normalizePhoneClient } from '@/src/lib/phoneUtils';
-import { isCloudFunctionUnavailableError } from '@/src/lib/phoneAuth';
+import { normalizePhoneClient } from '@/src/lib/phoneUtils';
+import { findAccountUniquenessConflicts, isCloudFunctionUnavailableError } from '@/src/lib/phoneAuth';
 import { collection, query, where, getDocs, doc, getDoc, addDoc, setDoc, deleteDoc, serverTimestamp, onSnapshot, limit, initializeFirestore } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { User, getAuth, createUserWithEmailAndPassword, updateProfile, deleteUser, signOut } from 'firebase/auth';
@@ -653,25 +653,16 @@ export default function ParentOverview({ activeTab, userData, user }: Props) {
 
         console.warn('createChildAccount unavailable, using isolated secondary-app fallback:', fnErr);
 
-        if (userPhone) {
-          try {
-            const phoneVariants = buildClientPhoneVariants(rawPhone, '+216');
-            if (phoneVariants.length > 0) {
-              const existingPhoneSnap = await getDocs(
-                query(collection(db, 'users'), where('phone', 'in', phoneVariants), limit(1))
-              );
-              if (!existingPhoneSnap.empty) {
-                const dupErr = new Error('رقم الهاتف مستخدم بالفعل لحساب آخر') as Error & { code?: string };
-                dupErr.code = 'functions/already-exists';
-                throw dupErr;
-              }
-            }
-          } catch (phoneCheckErr: any) {
-            if (phoneCheckErr?.code === 'functions/already-exists') {
-              throw phoneCheckErr;
-            }
-            // Non-fatal if users list query is restricted by strict rules
-          }
+        const conflicts = await findAccountUniquenessConflicts({
+          db,
+          email: cleanEmail,
+          phone: userPhone || rawPhone,
+          countryDialCode: '+216',
+        });
+        if (conflicts.errorMessage) {
+          const dupErr = new Error(conflicts.errorMessage) as Error & { code?: string };
+          dupErr.code = 'functions/already-exists';
+          throw dupErr;
         }
 
         const secondaryAppName = `masar_child_creator_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
